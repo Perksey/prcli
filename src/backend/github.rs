@@ -1,0 +1,1209 @@
+//! GitHub implementation of the [`Backend`] trait.
+//!
+//! Most operations use the GraphQL API because resolving threads, pending
+//! reviews and per-user viewed state are not exposed over REST. REST is used
+//! for the changed-file list (which carries rename metadata), raw blob
+//! contents, merge-base discovery and immediate (non-pending) replies.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use octocrab::Octocrab;
+use octocrab::models::CommentId;
+use octocrab::models::repos::{DiffEntry, DiffEntryStatus};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    Backend, Comment, CommentKind, DiffSide, FileChange, FileContent, FileSide, FileStatus, PrData,
+    ReviewEvent, ReviewState, ReviewThread, Role, TimelineEntry,
+};
+
+pub struct GitHubBackend {
+    crab: Octocrab,
+    owner: String,
+    repo: String,
+    number: u64,
+    // Populated by `load`.
+    pr_id: String,
+    head_sha: String,
+    merge_base_sha: String,
+    pending_review_id: Option<String>,
+    /// path -> (old path if renamed/copied, status)
+    file_meta: HashMap<String, (Option<String>, FileStatus)>,
+}
+
+impl GitHubBackend {
+    pub fn new(token: &str, owner: &str, repo: &str, number: u64) -> Result<Self> {
+        let crab = Octocrab::builder()
+            .personal_token(token.to_string())
+            .build()
+            .context("failed to construct GitHub client")?;
+        Ok(Self {
+            crab,
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number,
+            pr_id: String::new(),
+            head_sha: String::new(),
+            merge_base_sha: String::new(),
+            pending_review_id: None,
+            file_meta: HashMap::new(),
+        })
+    }
+
+    async fn gql(&self, query: &str, vars: Value) -> Result<Value> {
+        self.crab
+            .graphql(&json!({ "query": query, "variables": vars }))
+            .await
+            .map_err(api_err)
+    }
+
+    async fn ensure_pending_review(&mut self) -> Result<String> {
+        if let Some(id) = &self.pending_review_id {
+            return Ok(id.clone());
+        }
+        let data = self
+            .gql(
+                "mutation($pr:ID!) { addPullRequestReview(input:{pullRequestId:$pr}) { \
+                   pullRequestReview { id } } }",
+                json!({ "pr": self.pr_id }),
+            )
+            .await?;
+        let id = data["addPullRequestReview"]["pullRequestReview"]["id"]
+            .as_str()
+            .context("no pending review id returned")?
+            .to_string();
+        self.pending_review_id = Some(id.clone());
+        Ok(id)
+    }
+}
+
+fn api_err(e: octocrab::Error) -> anyhow::Error {
+    match e {
+        octocrab::Error::GitHub { source, .. } => anyhow!("GitHub: {}", source.message),
+        octocrab::Error::Graphql { source, .. } => anyhow!(
+            "GitHub: {}",
+            source
+                .0
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        other => anyhow!("{other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GraphQL response shapes
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PageInfo {
+    #[serde(rename = "hasNextPage")]
+    has_next_page: bool,
+    #[serde(rename = "endCursor")]
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Conn<T> {
+    #[serde(rename = "pageInfo")]
+    page_info: PageInfo,
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Deserialize)]
+struct Actor {
+    login: String,
+}
+
+fn who(a: &Option<Actor>) -> &str {
+    a.as_ref().map(|a| a.login.as_str()).unwrap_or("ghost")
+}
+
+#[derive(Deserialize)]
+struct NameObj {
+    name: String,
+}
+
+/// A union member that has either a `login` or a `name` (User/Bot/Team/...).
+#[derive(Deserialize)]
+struct Named {
+    login: Option<String>,
+    name: Option<String>,
+}
+
+impl Named {
+    fn display(&self) -> &str {
+        self.login
+            .as_deref()
+            .or(self.name.as_deref())
+            .unwrap_or("unknown")
+    }
+}
+
+#[derive(Deserialize)]
+struct IdObj {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrCore {
+    id: String,
+    number: u64,
+    title: String,
+    state: String,
+    is_draft: bool,
+    body: String,
+    created_at: DateTime<Utc>,
+    author: Option<Actor>,
+    author_association: String,
+    viewer_can_update: bool,
+    head_ref_oid: String,
+    base_ref_oid: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentNode {
+    id: String,
+    full_database_id: Option<Value>,
+    author: Option<Actor>,
+    author_association: String,
+    body: String,
+    created_at: DateTime<Utc>,
+    viewer_can_update: bool,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    pull_request_review: Option<IdObj>,
+}
+
+impl CommentNode {
+    fn to_comment(&self, kind: CommentKind) -> Comment {
+        Comment {
+            id: self.id.clone(),
+            kind,
+            author: who(&self.author).to_string(),
+            role: map_role(&self.author_association),
+            created_at: self.created_at,
+            body: self.body.clone(),
+            can_edit: self.viewer_can_update,
+            pending: self.state.as_deref() == Some("PENDING"),
+        }
+    }
+
+    fn db_id(&self) -> Option<u64> {
+        match &self.full_database_id {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(s)) => s.parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadNode {
+    id: String,
+    is_resolved: bool,
+    is_outdated: bool,
+    path: String,
+    line: Option<u32>,
+    diff_side: String,
+    comments: Conn<CommentNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewNode {
+    id: String,
+    author: Option<Actor>,
+    author_association: String,
+    body: String,
+    created_at: DateTime<Utc>,
+    viewer_can_update: bool,
+    state: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommitNode {
+    abbreviated_oid: String,
+    message_headline: String,
+    committed_date: DateTime<Utc>,
+    author: Option<CommitAuthor>,
+}
+
+#[derive(Deserialize)]
+struct CommitAuthor {
+    name: Option<String>,
+    user: Option<Actor>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActorEvent {
+    actor: Option<Actor>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LabelEvent {
+    actor: Option<Actor>,
+    label: NameObj,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignEvent {
+    actor: Option<Actor>,
+    assignee: Option<Named>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewReqEvent {
+    actor: Option<Actor>,
+    requested_reviewer: Option<Named>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameEvent {
+    actor: Option<Actor>,
+    previous_title: String,
+    current_title: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForcePushEvent {
+    actor: Option<Actor>,
+    before_commit: Option<OidObj>,
+    after_commit: Option<OidObj>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OidObj {
+    abbreviated_oid: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BaseRefEvent {
+    actor: Option<Actor>,
+    previous_ref_name: String,
+    current_ref_name: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MilestoneEvent {
+    actor: Option<Actor>,
+    milestone_title: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CrossRefEvent {
+    actor: Option<Actor>,
+    created_at: DateTime<Utc>,
+    source: Option<CrossRefSource>,
+}
+
+#[derive(Deserialize)]
+struct CrossRefSource {
+    #[serde(rename = "__typename", default)]
+    typename: String,
+    number: Option<u64>,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum TimelineNode {
+    IssueComment(CommentNode),
+    PullRequestReview(ReviewNode),
+    PullRequestCommit {
+        commit: CommitNode,
+    },
+    LabeledEvent(LabelEvent),
+    UnlabeledEvent(LabelEvent),
+    AssignedEvent(AssignEvent),
+    UnassignedEvent(AssignEvent),
+    ReviewRequestedEvent(ReviewReqEvent),
+    ReviewRequestRemovedEvent(ReviewReqEvent),
+    ReviewDismissedEvent(ActorEvent),
+    RenamedTitleEvent(RenameEvent),
+    HeadRefForcePushedEvent(ForcePushEvent),
+    BaseRefChangedEvent(BaseRefEvent),
+    ClosedEvent(ActorEvent),
+    ReopenedEvent(ActorEvent),
+    MergedEvent(ActorEvent),
+    ReadyForReviewEvent(ActorEvent),
+    ConvertToDraftEvent(ActorEvent),
+    MilestonedEvent(MilestoneEvent),
+    DemilestonedEvent(MilestoneEvent),
+    CrossReferencedEvent(CrossRefEvent),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileNode {
+    path: String,
+    viewer_viewed_state: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingReviewNode {
+    id: String,
+    author: Option<Actor>,
+}
+
+fn map_role(s: &str) -> Role {
+    match s {
+        "OWNER" => Role::Owner,
+        "MEMBER" => Role::Member,
+        "COLLABORATOR" => Role::Collaborator,
+        "CONTRIBUTOR" => Role::Contributor,
+        "FIRST_TIME_CONTRIBUTOR" => Role::FirstTimeContributor,
+        "FIRST_TIMER" => Role::FirstTimer,
+        "MANNEQUIN" => Role::Mannequin,
+        _ => Role::None,
+    }
+}
+
+fn map_review_state(s: &str) -> ReviewState {
+    match s {
+        "PENDING" => ReviewState::Pending,
+        "APPROVED" => ReviewState::Approved,
+        "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+        "DISMISSED" => ReviewState::Dismissed,
+        _ => ReviewState::Commented,
+    }
+}
+
+fn map_status(s: &DiffEntryStatus) -> FileStatus {
+    match s {
+        DiffEntryStatus::Added => FileStatus::Added,
+        DiffEntryStatus::Removed => FileStatus::Removed,
+        DiffEntryStatus::Modified => FileStatus::Modified,
+        DiffEntryStatus::Renamed => FileStatus::Renamed,
+        DiffEntryStatus::Copied => FileStatus::Copied,
+        DiffEntryStatus::Changed => FileStatus::Changed,
+        _ => FileStatus::Unchanged,
+    }
+}
+
+/// Percent-encode a repo path for use in a REST route, preserving `/`.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+const TIMELINE_TYPES: &str = "PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, ISSUE_COMMENT, \
+    LABELED_EVENT, UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, REVIEW_REQUESTED_EVENT, \
+    REVIEW_REQUEST_REMOVED_EVENT, REVIEW_DISMISSED_EVENT, RENAMED_TITLE_EVENT, \
+    HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, \
+    MERGED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, MILESTONED_EVENT, \
+    DEMILESTONED_EVENT, CROSS_REFERENCED_EVENT";
+
+const TIMELINE_NODES: &str = r#"
+  __typename
+  ... on IssueComment { id fullDatabaseId author{login} authorAssociation body createdAt viewerCanUpdate }
+  ... on PullRequestReview { id author{login} authorAssociation body createdAt viewerCanUpdate state }
+  ... on PullRequestCommit { commit { abbreviatedOid messageHeadline committedDate author { name user { login } } } }
+  ... on LabeledEvent { actor{login} label{name} createdAt }
+  ... on UnlabeledEvent { actor{login} label{name} createdAt }
+  ... on AssignedEvent { actor{login} assignee{ ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{name} } createdAt }
+  ... on UnassignedEvent { actor{login} assignee{ ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{name} } createdAt }
+  ... on ReviewRequestedEvent { actor{login} requestedReviewer{ ... on User{login} ... on Team{name} ... on Mannequin{login} } createdAt }
+  ... on ReviewRequestRemovedEvent { actor{login} requestedReviewer{ ... on User{login} ... on Team{name} ... on Mannequin{login} } createdAt }
+  ... on ReviewDismissedEvent { actor{login} createdAt }
+  ... on RenamedTitleEvent { actor{login} previousTitle currentTitle createdAt }
+  ... on HeadRefForcePushedEvent { actor{login} beforeCommit{abbreviatedOid} afterCommit{abbreviatedOid} createdAt }
+  ... on BaseRefChangedEvent { actor{login} previousRefName currentRefName createdAt }
+  ... on ClosedEvent { actor{login} createdAt }
+  ... on ReopenedEvent { actor{login} createdAt }
+  ... on MergedEvent { actor{login} createdAt }
+  ... on ReadyForReviewEvent { actor{login} createdAt }
+  ... on ConvertToDraftEvent { actor{login} createdAt }
+  ... on MilestonedEvent { actor{login} milestoneTitle createdAt }
+  ... on DemilestonedEvent { actor{login} milestoneTitle createdAt }
+  ... on CrossReferencedEvent { actor{login} createdAt source{ __typename ... on Issue{number title} ... on PullRequest{number title} } }
+"#;
+
+const COMMENT_NODES: &str = "id fullDatabaseId author{login} authorAssociation body createdAt \
+    viewerCanUpdate state pullRequestReview{id}";
+
+fn thread_nodes() -> String {
+    format!(
+        "id isResolved isOutdated path line diffSide \
+         comments(first:100){{ pageInfo{{hasNextPage endCursor}} nodes{{ {COMMENT_NODES} }} }}"
+    )
+}
+
+fn main_query() -> String {
+    format!(
+        r#"query($owner:String!, $name:String!, $number:Int!) {{
+  viewer {{ login }}
+  repository(owner:$owner, name:$name) {{
+    pullRequest(number:$number) {{
+      id number title state isDraft body createdAt
+      author {{ login }} authorAssociation viewerCanUpdate
+      headRefOid baseRefOid
+      reviews(states:[PENDING], first:10) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ id author{{login}} }}
+      }}
+      timelineItems(first:100, itemTypes:[{TIMELINE_TYPES}]) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ {TIMELINE_NODES} }}
+      }}
+      reviewThreads(first:50) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ {} }}
+      }}
+      files(first:100) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ path viewerViewedState }}
+      }}
+    }}
+  }}
+}}"#,
+        thread_nodes()
+    )
+}
+
+impl GitHubBackend {
+    /// Fetch remaining pages of a PR-level connection (`timelineItems`,
+    /// `reviewThreads` or `files`), appending raw nodes to `out`.
+    async fn paginate_pr_conn(
+        &self,
+        conn_query: &str,
+        conn_name: &str,
+        mut page: PageInfo,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        while page.has_next_page {
+            let cursor = page.end_cursor.clone().context("missing endCursor")?;
+            let data = self
+                .gql(
+                    conn_query,
+                    json!({
+                        "owner": self.owner, "name": self.repo,
+                        "number": self.number, "cursor": cursor,
+                    }),
+                )
+                .await?;
+            let mut conn = data["repository"]["pullRequest"][conn_name].clone();
+            page = serde_json::from_value(conn["pageInfo"].take())?;
+            if let Value::Array(nodes) = conn["nodes"].take() {
+                out.extend(nodes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch all comments of one thread beyond the first page.
+    async fn paginate_thread_comments(
+        &self,
+        thread_id: &str,
+        mut page: PageInfo,
+        out: &mut Vec<Option<CommentNode>>,
+    ) -> Result<()> {
+        let query = format!(
+            "query($id:ID!, $cursor:String!) {{ node(id:$id) {{ \
+               ... on PullRequestReviewThread {{ comments(first:100, after:$cursor) {{ \
+                 pageInfo{{hasNextPage endCursor}} nodes{{ {COMMENT_NODES} }} }} }} }} }}"
+        );
+        while page.has_next_page {
+            let cursor = page.end_cursor.clone().context("missing endCursor")?;
+            let data = self
+                .gql(&query, json!({ "id": thread_id, "cursor": cursor }))
+                .await?;
+            let conn: Conn<CommentNode> = serde_json::from_value(data["node"]["comments"].clone())?;
+            page = conn.page_info;
+            out.extend(conn.nodes);
+        }
+        Ok(())
+    }
+}
+
+fn timeline_entry(node: TimelineNode) -> Option<TimelineEntry> {
+    let ev = |text: String, date: DateTime<Utc>| {
+        Some(TimelineEntry::Event {
+            icon: "·",
+            text,
+            date: Some(date),
+        })
+    };
+    match node {
+        TimelineNode::IssueComment(c) => {
+            Some(TimelineEntry::Comment(c.to_comment(CommentKind::Issue)))
+        }
+        TimelineNode::PullRequestReview(r) => Some(TimelineEntry::Review {
+            id: r.id.clone(),
+            state: map_review_state(&r.state),
+            comment: Comment {
+                id: r.id,
+                kind: CommentKind::ReviewBody,
+                author: who(&r.author).to_string(),
+                role: map_role(&r.author_association),
+                created_at: r.created_at,
+                body: r.body,
+                can_edit: r.viewer_can_update,
+                pending: r.state == "PENDING",
+            },
+            thread_ids: Vec::new(),
+        }),
+        TimelineNode::PullRequestCommit { commit } => {
+            let author = commit
+                .author
+                .as_ref()
+                .and_then(|a| {
+                    a.user
+                        .as_ref()
+                        .map(|u| u.login.clone())
+                        .or_else(|| a.name.clone())
+                })
+                .unwrap_or_else(|| "unknown".into());
+            ev(
+                format!(
+                    "{author} committed {}: {}",
+                    commit.abbreviated_oid, commit.message_headline
+                ),
+                commit.committed_date,
+            )
+        }
+        TimelineNode::LabeledEvent(e) => ev(
+            format!("{} added the '{}' label", who(&e.actor), e.label.name),
+            e.created_at,
+        ),
+        TimelineNode::UnlabeledEvent(e) => ev(
+            format!("{} removed the '{}' label", who(&e.actor), e.label.name),
+            e.created_at,
+        ),
+        TimelineNode::AssignedEvent(e) => ev(
+            format!(
+                "{} assigned {}",
+                who(&e.actor),
+                e.assignee
+                    .as_ref()
+                    .map(|a| a.display())
+                    .unwrap_or("unknown")
+            ),
+            e.created_at,
+        ),
+        TimelineNode::UnassignedEvent(e) => ev(
+            format!(
+                "{} unassigned {}",
+                who(&e.actor),
+                e.assignee
+                    .as_ref()
+                    .map(|a| a.display())
+                    .unwrap_or("unknown")
+            ),
+            e.created_at,
+        ),
+        TimelineNode::ReviewRequestedEvent(e) => ev(
+            format!(
+                "{} requested a review from {}",
+                who(&e.actor),
+                e.requested_reviewer
+                    .as_ref()
+                    .map(|r| r.display())
+                    .unwrap_or("unknown")
+            ),
+            e.created_at,
+        ),
+        TimelineNode::ReviewRequestRemovedEvent(e) => ev(
+            format!(
+                "{} removed the review request for {}",
+                who(&e.actor),
+                e.requested_reviewer
+                    .as_ref()
+                    .map(|r| r.display())
+                    .unwrap_or("unknown")
+            ),
+            e.created_at,
+        ),
+        TimelineNode::ReviewDismissedEvent(e) => ev(
+            format!("{} dismissed a review", who(&e.actor)),
+            e.created_at,
+        ),
+        TimelineNode::RenamedTitleEvent(e) => ev(
+            format!(
+                "{} changed the title: '{}' -> '{}'",
+                who(&e.actor),
+                e.previous_title,
+                e.current_title
+            ),
+            e.created_at,
+        ),
+        TimelineNode::HeadRefForcePushedEvent(e) => ev(
+            format!(
+                "{} force-pushed {} -> {}",
+                who(&e.actor),
+                e.before_commit
+                    .as_ref()
+                    .map(|c| c.abbreviated_oid.as_str())
+                    .unwrap_or("?"),
+                e.after_commit
+                    .as_ref()
+                    .map(|c| c.abbreviated_oid.as_str())
+                    .unwrap_or("?")
+            ),
+            e.created_at,
+        ),
+        TimelineNode::BaseRefChangedEvent(e) => ev(
+            format!(
+                "{} changed the base branch: {} -> {}",
+                who(&e.actor),
+                e.previous_ref_name,
+                e.current_ref_name
+            ),
+            e.created_at,
+        ),
+        TimelineNode::ClosedEvent(e) => ev(format!("{} closed this", who(&e.actor)), e.created_at),
+        TimelineNode::ReopenedEvent(e) => {
+            ev(format!("{} reopened this", who(&e.actor)), e.created_at)
+        }
+        TimelineNode::MergedEvent(e) => ev(format!("{} merged this", who(&e.actor)), e.created_at),
+        TimelineNode::ReadyForReviewEvent(e) => ev(
+            format!("{} marked this as ready for review", who(&e.actor)),
+            e.created_at,
+        ),
+        TimelineNode::ConvertToDraftEvent(e) => ev(
+            format!("{} converted this to draft", who(&e.actor)),
+            e.created_at,
+        ),
+        TimelineNode::MilestonedEvent(e) => ev(
+            format!(
+                "{} added this to the '{}' milestone",
+                who(&e.actor),
+                e.milestone_title
+            ),
+            e.created_at,
+        ),
+        TimelineNode::DemilestonedEvent(e) => ev(
+            format!(
+                "{} removed this from the '{}' milestone",
+                who(&e.actor),
+                e.milestone_title
+            ),
+            e.created_at,
+        ),
+        TimelineNode::CrossReferencedEvent(e) => {
+            let src = e
+                .source
+                .as_ref()
+                .map(|s| {
+                    format!(
+                        "{} #{}: {}",
+                        if s.typename == "Issue" { "issue" } else { "PR" },
+                        s.number.unwrap_or(0),
+                        s.title.as_deref().unwrap_or("")
+                    )
+                })
+                .unwrap_or_else(|| "another item".into());
+            ev(
+                format!("{} mentioned this in {src}", who(&e.actor)),
+                e.created_at,
+            )
+        }
+        TimelineNode::Other => None,
+    }
+}
+
+#[async_trait]
+impl Backend for GitHubBackend {
+    fn repo_slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    async fn load(&mut self) -> Result<PrData> {
+        let vars = json!({ "owner": self.owner, "name": self.repo, "number": self.number });
+        let mut data = self.gql(&main_query(), vars).await?;
+        let viewer = data["viewer"]["login"]
+            .as_str()
+            .context("missing viewer login")?
+            .to_string();
+        let mut pr = data["repository"]["pullRequest"].take();
+        if pr.is_null() {
+            bail!(
+                "pull request #{} not found in {}/{}",
+                self.number,
+                self.owner,
+                self.repo
+            );
+        }
+        let core: PrCore = serde_json::from_value(pr.clone())?;
+        self.pr_id = core.id.clone();
+        self.head_sha = core.head_ref_oid.clone();
+
+        // Viewer's pending review, if any.
+        let pending: Conn<PendingReviewNode> = serde_json::from_value(pr["reviews"].take())?;
+        self.pending_review_id = pending
+            .nodes
+            .into_iter()
+            .flatten()
+            .find(|r| who(&r.author) == viewer)
+            .map(|r| r.id);
+
+        // Collect all pages of the three PR-level connections as raw nodes.
+        let mut tl_conn = pr["timelineItems"].take();
+        let tl_page: PageInfo = serde_json::from_value(tl_conn["pageInfo"].take())?;
+        let mut tl_nodes = match tl_conn["nodes"].take() {
+            Value::Array(a) => a,
+            _ => Vec::new(),
+        };
+        let tl_query = format!(
+            "query($owner:String!, $name:String!, $number:Int!, $cursor:String!) {{ \
+               repository(owner:$owner, name:$name) {{ pullRequest(number:$number) {{ \
+                 timelineItems(first:100, after:$cursor, itemTypes:[{TIMELINE_TYPES}]) {{ \
+                   pageInfo{{hasNextPage endCursor}} nodes{{ {TIMELINE_NODES} }} }} }} }} }}"
+        );
+        self.paginate_pr_conn(&tl_query, "timelineItems", tl_page, &mut tl_nodes)
+            .await?;
+
+        let mut th_conn = pr["reviewThreads"].take();
+        let th_page: PageInfo = serde_json::from_value(th_conn["pageInfo"].take())?;
+        let mut th_nodes = match th_conn["nodes"].take() {
+            Value::Array(a) => a,
+            _ => Vec::new(),
+        };
+        let th_query = format!(
+            "query($owner:String!, $name:String!, $number:Int!, $cursor:String!) {{ \
+               repository(owner:$owner, name:$name) {{ pullRequest(number:$number) {{ \
+                 reviewThreads(first:50, after:$cursor) {{ \
+                   pageInfo{{hasNextPage endCursor}} nodes{{ {} }} }} }} }} }}",
+            thread_nodes()
+        );
+        self.paginate_pr_conn(&th_query, "reviewThreads", th_page, &mut th_nodes)
+            .await?;
+
+        let mut fi_conn = pr["files"].take();
+        let mut viewed: HashMap<String, bool> = HashMap::new();
+        if !fi_conn.is_null() {
+            let fi_page: PageInfo = serde_json::from_value(fi_conn["pageInfo"].take())?;
+            let mut fi_nodes = match fi_conn["nodes"].take() {
+                Value::Array(a) => a,
+                _ => Vec::new(),
+            };
+            let fi_query = "query($owner:String!, $name:String!, $number:Int!, $cursor:String!) { \
+               repository(owner:$owner, name:$name) { pullRequest(number:$number) { \
+                 files(first:100, after:$cursor) { \
+                   pageInfo{hasNextPage endCursor} nodes{ path viewerViewedState } } } } }";
+            self.paginate_pr_conn(fi_query, "files", fi_page, &mut fi_nodes)
+                .await?;
+            for n in fi_nodes {
+                if let Ok(f) = serde_json::from_value::<FileNode>(n) {
+                    viewed.insert(f.path, f.viewer_viewed_state == "VIEWED");
+                }
+            }
+        }
+
+        // Review threads, paginating comments where needed.
+        let mut threads = Vec::new();
+        for raw in th_nodes {
+            if raw.is_null() {
+                continue;
+            }
+            let node: ThreadNode = serde_json::from_value(raw)?;
+            let ThreadNode {
+                id,
+                is_resolved,
+                is_outdated,
+                path,
+                line,
+                diff_side,
+                comments,
+            } = node;
+            let mut comment_opts = comments.nodes;
+            self.paginate_thread_comments(&id, comments.page_info, &mut comment_opts)
+                .await?;
+            let comment_nodes: Vec<CommentNode> = comment_opts.into_iter().flatten().collect();
+            let review_id = comment_nodes
+                .first()
+                .and_then(|c| c.pull_request_review.as_ref())
+                .map(|r| r.id.clone());
+            let root_comment_db_id = comment_nodes.first().and_then(|c| c.db_id());
+            threads.push(ReviewThread {
+                id,
+                resolved: is_resolved,
+                outdated: is_outdated,
+                path,
+                line,
+                side: if diff_side == "LEFT" {
+                    DiffSide::Left
+                } else {
+                    DiffSide::Right
+                },
+                review_id,
+                root_comment_db_id,
+                comments: comment_nodes
+                    .iter()
+                    .map(|c| c.to_comment(CommentKind::ReviewComment))
+                    .collect(),
+            });
+        }
+
+        // Timeline, then attach thread ids to their owning reviews.
+        let mut timeline: Vec<TimelineEntry> = Vec::new();
+        for raw in tl_nodes {
+            if raw.is_null() {
+                continue;
+            }
+            let node: TimelineNode = serde_json::from_value(raw)?;
+            if let Some(entry) = timeline_entry(node) {
+                timeline.push(entry);
+            }
+        }
+        for entry in &mut timeline {
+            if let TimelineEntry::Review { id, thread_ids, .. } = entry {
+                *thread_ids = threads
+                    .iter()
+                    .filter(|t| t.review_id.as_deref() == Some(id.as_str()))
+                    .map(|t| t.id.clone())
+                    .collect();
+            }
+        }
+        // The viewer's pending review is not always a timeline item; make sure
+        // its threads are visible on the details view regardless.
+        if let Some(pid) = self.pending_review_id.clone() {
+            let present = timeline
+                .iter()
+                .any(|e| matches!(e, TimelineEntry::Review { id, .. } if *id == pid));
+            if !present {
+                let thread_ids: Vec<String> = threads
+                    .iter()
+                    .filter(|t| t.review_id.as_deref() == Some(pid.as_str()))
+                    .map(|t| t.id.clone())
+                    .collect();
+                timeline.push(TimelineEntry::Review {
+                    id: pid.clone(),
+                    state: ReviewState::Pending,
+                    comment: Comment {
+                        id: pid,
+                        kind: CommentKind::ReviewBody,
+                        author: viewer.clone(),
+                        role: Role::None,
+                        created_at: Utc::now(),
+                        body: String::new(),
+                        can_edit: true,
+                        pending: true,
+                    },
+                    thread_ids,
+                });
+            }
+        }
+
+        // Changed files via REST (carries rename metadata), merged with the
+        // GraphQL per-viewer viewed state.
+        let first_page: octocrab::Page<DiffEntry> = self
+            .crab
+            .get(
+                format!(
+                    "/repos/{}/{}/pulls/{}/files",
+                    self.owner, self.repo, self.number
+                ),
+                Some(&[("per_page", "100")]),
+            )
+            .await
+            .map_err(api_err)?;
+        let rest_files: Vec<DiffEntry> = self.crab.all_pages(first_page).await.map_err(api_err)?;
+        self.file_meta = rest_files
+            .iter()
+            .map(|d| {
+                (
+                    d.filename.clone(),
+                    (d.previous_filename.clone(), map_status(&d.status)),
+                )
+            })
+            .collect();
+        let files: Vec<FileChange> = rest_files
+            .iter()
+            .map(|d| FileChange {
+                path: d.filename.clone(),
+                old_path: d.previous_filename.clone(),
+                status: map_status(&d.status),
+                additions: d.additions,
+                deletions: d.deletions,
+                viewed: *viewed.get(&d.filename).unwrap_or(&false),
+            })
+            .collect();
+
+        // The PR diff on GitHub is merge-base...head; find the merge base so
+        // locally computed diffs match what github.com shows.
+        let cmp = self
+            .crab
+            .commits(&self.owner, &self.repo)
+            .compare(core.base_ref_oid.clone(), core.head_ref_oid.clone())
+            .per_page(1u8)
+            .send()
+            .await
+            .map_err(api_err)?;
+        self.merge_base_sha = cmp.merge_base_commit.sha.clone();
+
+        let state = if core.state == "MERGED" {
+            "merged"
+        } else if core.state == "CLOSED" {
+            "closed"
+        } else if core.is_draft {
+            "draft"
+        } else {
+            "open"
+        };
+
+        Ok(PrData {
+            number: core.number,
+            title: core.title.clone(),
+            state: state.to_string(),
+            author: who(&core.author).to_string(),
+            description: Comment {
+                id: core.id,
+                kind: CommentKind::PrBody,
+                author: who(&core.author).to_string(),
+                role: map_role(&core.author_association),
+                created_at: core.created_at,
+                body: core.body,
+                can_edit: core.viewer_can_update,
+                pending: false,
+            },
+            timeline,
+            threads,
+            files,
+            has_pending_review: self.pending_review_id.is_some(),
+            head: core.head_ref_oid,
+        })
+    }
+
+    async fn file_content(&mut self, path: &str, side: FileSide) -> Result<FileContent> {
+        let (old_path, status) = self
+            .file_meta
+            .get(path)
+            .cloned()
+            .unwrap_or((None, FileStatus::Modified));
+        let (sha, fetch_path) = match side {
+            FileSide::Base => {
+                if status == FileStatus::Added {
+                    return Ok(FileContent::Absent);
+                }
+                (
+                    self.merge_base_sha.clone(),
+                    old_path.unwrap_or_else(|| path.to_string()),
+                )
+            }
+            FileSide::Head => {
+                if status == FileStatus::Removed {
+                    return Ok(FileContent::Absent);
+                }
+                (self.head_sha.clone(), path.to_string())
+            }
+        };
+        let resp = self
+            .crab
+            .repos(&self.owner, &self.repo)
+            .raw_file(
+                octocrab::params::repos::Commitish(sha),
+                encode_path(&fetch_path),
+            )
+            .await
+            .map_err(api_err)?;
+        if resp.status() == 404 {
+            return Ok(FileContent::Absent);
+        }
+        if !resp.status().is_success() {
+            bail!("GitHub: HTTP {} fetching {fetch_path}", resp.status());
+        }
+        match self.crab.body_to_string(resp).await {
+            Ok(s) if s.contains('\0') => Ok(FileContent::Binary),
+            Ok(s) => Ok(FileContent::Text(s)),
+            Err(octocrab::Error::InvalidUtf8 { .. }) => Ok(FileContent::Binary),
+            Err(e) => Err(api_err(e)),
+        }
+    }
+
+    async fn post_pr_comment(&mut self, body: &str) -> Result<()> {
+        self.gql(
+            "mutation($id:ID!, $body:String!) { \
+               addComment(input:{subjectId:$id, body:$body}) { clientMutationId } }",
+            json!({ "id": self.pr_id, "body": body }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn reply_to_thread(&mut self, thread: &ReviewThread, body: &str) -> Result<()> {
+        if let Some(rid) = self.pending_review_id.clone() {
+            // A pending review exists: the reply becomes part of it, exactly
+            // as github.com does.
+            self.gql(
+                "mutation($rid:ID!, $tid:ID!, $body:String!) { \
+                   addPullRequestReviewThreadReply(input:{ \
+                     pullRequestReviewId:$rid, pullRequestReviewThreadId:$tid, body:$body}) { \
+                   clientMutationId } }",
+                json!({ "rid": rid, "tid": thread.id, "body": body }),
+            )
+            .await?;
+        } else {
+            let db_id = thread
+                .root_comment_db_id
+                .context("cannot reply to this thread")?;
+            self.crab
+                .pulls(&self.owner, &self.repo)
+                .reply_to_comment(self.number, CommentId(db_id), body)
+                .await
+                .map_err(api_err)?;
+        }
+        Ok(())
+    }
+
+    async fn start_pending_thread(
+        &mut self,
+        path: &str,
+        line: u32,
+        side: DiffSide,
+        body: &str,
+    ) -> Result<()> {
+        let rid = self.ensure_pending_review().await?;
+        self.gql(
+            "mutation($rid:ID!, $path:String!, $line:Int!, $side:DiffSide!, $body:String!) { \
+               addPullRequestReviewThread(input:{ \
+                 pullRequestReviewId:$rid, path:$path, line:$line, side:$side, body:$body}) { \
+               clientMutationId } }",
+            json!({
+                "rid": rid, "path": path, "line": line,
+                "side": if side == DiffSide::Left { "LEFT" } else { "RIGHT" },
+                "body": body,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn edit_comment(&mut self, kind: CommentKind, id: &str, body: &str) -> Result<()> {
+        let (query, vars) = match kind {
+            CommentKind::PrBody => (
+                "mutation($id:ID!, $body:String!) { \
+                   updatePullRequest(input:{pullRequestId:$id, body:$body}) { clientMutationId } }",
+                json!({ "id": id, "body": body }),
+            ),
+            CommentKind::Issue => (
+                "mutation($id:ID!, $body:String!) { \
+                   updateIssueComment(input:{id:$id, body:$body}) { clientMutationId } }",
+                json!({ "id": id, "body": body }),
+            ),
+            CommentKind::ReviewBody => (
+                "mutation($id:ID!, $body:String!) { \
+                   updatePullRequestReview(input:{pullRequestReviewId:$id, body:$body}) { \
+                   clientMutationId } }",
+                json!({ "id": id, "body": body }),
+            ),
+            CommentKind::ReviewComment => (
+                "mutation($id:ID!, $body:String!) { \
+                   updatePullRequestReviewComment(input:{ \
+                     pullRequestReviewCommentId:$id, body:$body}) { clientMutationId } }",
+                json!({ "id": id, "body": body }),
+            ),
+        };
+        self.gql(query, vars).await?;
+        Ok(())
+    }
+
+    async fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()> {
+        let query = if resolved {
+            "mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { clientMutationId } }"
+        } else {
+            "mutation($id:ID!) { unresolveReviewThread(input:{threadId:$id}) { clientMutationId } }"
+        };
+        self.gql(query, json!({ "id": thread_id })).await?;
+        Ok(())
+    }
+
+    async fn submit_review(&mut self, event: ReviewEvent, body: &str) -> Result<()> {
+        let ev = match event {
+            ReviewEvent::Approve => "APPROVE",
+            ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+            ReviewEvent::Comment => "COMMENT",
+        };
+        let body_val = if body.trim().is_empty() {
+            Value::Null
+        } else {
+            Value::String(body.to_string())
+        };
+        if let Some(rid) = self.pending_review_id.clone() {
+            self.gql(
+                "mutation($rid:ID!, $event:PullRequestReviewEvent!, $body:String) { \
+                   submitPullRequestReview(input:{ \
+                     pullRequestReviewId:$rid, event:$event, body:$body}) { clientMutationId } }",
+                json!({ "rid": rid, "event": ev, "body": body_val }),
+            )
+            .await?;
+        } else {
+            self.gql(
+                "mutation($pr:ID!, $event:PullRequestReviewEvent!, $body:String) { \
+                   addPullRequestReview(input:{pullRequestId:$pr, event:$event, body:$body}) { \
+                   clientMutationId } }",
+                json!({ "pr": self.pr_id, "event": ev, "body": body_val }),
+            )
+            .await?;
+        }
+        self.pending_review_id = None;
+        Ok(())
+    }
+
+    async fn set_file_viewed(&mut self, path: &str, viewed: bool) -> Result<()> {
+        let query = if viewed {
+            "mutation($pr:ID!, $path:String!) { \
+               markFileAsViewed(input:{pullRequestId:$pr, path:$path}) { clientMutationId } }"
+        } else {
+            "mutation($pr:ID!, $path:String!) { \
+               unmarkFileAsViewed(input:{pullRequestId:$pr, path:$path}) { clientMutationId } }"
+        };
+        self.gql(query, json!({ "pr": self.pr_id, "path": path }))
+            .await?;
+        Ok(())
+    }
+
+    async fn set_title(&mut self, title: &str) -> Result<()> {
+        self.gql(
+            "mutation($id:ID!, $title:String!) { \
+               updatePullRequest(input:{pullRequestId:$id, title:$title}) { clientMutationId } }",
+            json!({ "id": self.pr_id, "title": title }),
+        )
+        .await?;
+        Ok(())
+    }
+}

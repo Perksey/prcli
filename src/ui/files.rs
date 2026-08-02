@@ -1,0 +1,1327 @@
+//! File changes view: file tree sidebar plus inline/split diff panes with
+//! inline review threads and pending-comment creation.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+use crate::backend::{DiffSide, FileContent, FileSide, PrData, ReviewThread};
+use crate::diff::{DiffRow, DisplayRow, FileDiff, RowKind, display_rows, split_rows};
+use crate::highlight::StyledLine;
+
+use super::{
+    ADD_BG, ADD_FG, Action, ApiOp, App, CURSOR_BG, ComposeIntent, DEL_BG, DEL_FG, GHOST, SELECTED,
+    bar_color, collapsed_thread_line, comment_lines, display_width, ensure_visible, expand_tabs,
+    truncate_width, wrap_text,
+};
+
+const CONTEXT: usize = 3;
+const THREAD_INDENT: &str = "      ";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Tree,
+    Content,
+    Left,
+    Right,
+}
+
+pub struct FileView {
+    pub diff: FileDiff,
+    pub hl_old: Vec<StyledLine>,
+    pub hl_new: Vec<StyledLine>,
+    /// Set when the file cannot be rendered as a diff (binary, error, ...).
+    pub message: Option<String>,
+    pub expanded: HashSet<usize>,
+    pub cursor: usize,
+    pub scroll: usize,
+    /// Review-thread navigation sub-mode on the cursor line.
+    pub in_threads: bool,
+    pub thread_sel: Option<(String, String)>,
+    pub collapse_override: HashMap<String, bool>,
+}
+
+pub struct FilesState {
+    pub collapsed_dirs: HashSet<String>,
+    pub tree_sel: usize,
+    pub tree_scroll: usize,
+    pub pane: Pane,
+    pub split: bool,
+    pub current: Option<String>,
+    pub cache: HashMap<String, FileView>,
+    pub last_head: String,
+}
+
+impl FilesState {
+    pub fn new() -> Self {
+        Self {
+            collapsed_dirs: HashSet::new(),
+            tree_sel: 0,
+            tree_scroll: 0,
+            pane: Pane::Tree,
+            split: false,
+            current: None,
+            cache: HashMap::new(),
+            last_head: String::new(),
+        }
+    }
+}
+
+pub fn reconcile(app: &mut App) {
+    if app.files.last_head != app.data.head {
+        app.files.last_head = app.data.head.clone();
+        app.files.cache.clear();
+    }
+    let paths: HashSet<&str> = app.data.files.iter().map(|f| f.path.as_str()).collect();
+    if let Some(cur) = &app.files.current
+        && !paths.contains(cur.as_str())
+    {
+        app.files.current = None;
+    }
+    // Drop stale thread selections.
+    for view in app.files.cache.values_mut() {
+        if let Some((tid, cid)) = view.thread_sel.clone() {
+            let ok = app
+                .data
+                .thread(&tid)
+                .is_some_and(|t| t.comments.iter().any(|c| c.id == cid));
+            if !ok {
+                view.thread_sel = None;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File tree
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TreeRow {
+    Dir { path: String, depth: usize },
+    File { index: usize, depth: usize },
+}
+
+#[derive(Default)]
+struct TreeNode {
+    dirs: BTreeMap<String, TreeNode>,
+    files: Vec<(String, usize)>,
+}
+
+/// Build the visible rows of the file tree, honoring collapsed directories.
+/// Directories sort before files, each alphabetically.
+pub fn build_tree(paths: &[&str], collapsed: &HashSet<String>) -> Vec<TreeRow> {
+    let mut root = TreeNode::default();
+    for (idx, path) in paths.iter().enumerate() {
+        let mut node = &mut root;
+        let parts: Vec<&str> = path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            node = node.dirs.entry(part.to_string()).or_default();
+        }
+        node.files
+            .push((parts.last().unwrap_or(&"").to_string(), idx));
+    }
+    fn walk(
+        node: &TreeNode,
+        prefix: &str,
+        depth: usize,
+        collapsed: &HashSet<String>,
+        out: &mut Vec<TreeRow>,
+    ) {
+        for (name, child) in &node.dirs {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            out.push(TreeRow::Dir {
+                path: path.clone(),
+                depth,
+            });
+            if !collapsed.contains(&path) {
+                walk(child, &path, depth + 1, collapsed, out);
+            }
+        }
+        let mut files = node.files.clone();
+        files.sort();
+        for (_, idx) in files {
+            out.push(TreeRow::File { index: idx, depth });
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root, "", 0, collapsed, &mut out);
+    out
+}
+
+fn tree_rows(app: &App) -> Vec<TreeRow> {
+    let paths: Vec<&str> = app.data.files.iter().map(|f| f.path.as_str()).collect();
+    build_tree(&paths, &app.files.collapsed_dirs)
+}
+
+// ---------------------------------------------------------------------------
+// File loading
+// ---------------------------------------------------------------------------
+
+fn ensure_loaded(app: &mut App, path: &str) {
+    if app.files.cache.contains_key(path) {
+        return;
+    }
+    let base = app
+        .rt
+        .block_on(app.backend.file_content(path, FileSide::Base));
+    let head = app
+        .rt
+        .block_on(app.backend.file_content(path, FileSide::Head));
+    let view = match (base, head) {
+        (Err(e), _) | (_, Err(e)) => error_view(format!("Failed to load file: {e:#}")),
+        (Ok(FileContent::Binary), _) | (_, Ok(FileContent::Binary)) => {
+            error_view("Binary file not rendered.".to_string())
+        }
+        (Ok(base), Ok(head)) => {
+            let old_text = expand_lines(match &base {
+                FileContent::Text(t) => t,
+                _ => "",
+            });
+            let new_text = expand_lines(match &head {
+                FileContent::Text(t) => t,
+                _ => "",
+            });
+            let diff = FileDiff::compute(&old_text, &new_text);
+            let hl_old = app.highlighter.highlight_file(path, &diff.old_lines);
+            let hl_new = app.highlighter.highlight_file(path, &diff.new_lines);
+            FileView {
+                diff,
+                hl_old,
+                hl_new,
+                message: None,
+                expanded: HashSet::new(),
+                cursor: 0,
+                scroll: 0,
+                in_threads: false,
+                thread_sel: None,
+                collapse_override: HashMap::new(),
+            }
+        }
+    };
+    app.files.cache.insert(path.to_string(), view);
+}
+
+fn error_view(message: String) -> FileView {
+    FileView {
+        diff: FileDiff::compute("", ""),
+        hl_old: Vec::new(),
+        hl_new: Vec::new(),
+        message: Some(message),
+        expanded: HashSet::new(),
+        cursor: 0,
+        scroll: 0,
+        in_threads: false,
+        thread_sel: None,
+        collapse_override: HashMap::new(),
+    }
+}
+
+fn expand_lines(text: &str) -> String {
+    if text.contains('\t') {
+        text.split('\n')
+            .map(expand_tabs)
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        text.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anchors: which diff rows carry review threads
+// ---------------------------------------------------------------------------
+
+/// thread indices (into `data.threads`) anchored on each row of `diff.rows`.
+fn anchors(data: &PrData, path: &str, diff: &FileDiff) -> HashMap<usize, Vec<usize>> {
+    let mut map: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, t) in data.threads.iter().enumerate() {
+        if t.path != path || t.comments.is_empty() {
+            continue;
+        }
+        let Some(line) = t.line else { continue };
+        if let Some(row) = diff.find_row(t.side, line) {
+            map.entry(row).or_default().push(i);
+        }
+    }
+    map
+}
+
+/// Threads anchored at the given content-list index (inline row or split row).
+fn threads_at(
+    app: &App,
+    view: &FileView,
+    anchor_map: &HashMap<usize, Vec<usize>>,
+    idx: usize,
+) -> Vec<usize> {
+    let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+    if app.files.split {
+        let split = split_rows(&view.diff.rows, &display);
+        let Some(sr) = split.get(idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for side in [sr.left, sr.right] {
+            if let Some(r) = side
+                && let Some(v) = anchor_map.get(&r)
+            {
+                for t in v {
+                    if !out.contains(t) {
+                        out.push(*t);
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        match display.get(idx) {
+            Some(DisplayRow::Row(r)) => anchor_map.get(r).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Flattened (thread id, comment id) pairs navigable at a row, honoring
+/// per-thread collapse state.
+fn thread_items(app: &App, view: &FileView, threads: &[usize]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for &ti in threads {
+        let t = &app.data.threads[ti];
+        let collapsed = view
+            .collapse_override
+            .get(&t.id)
+            .copied()
+            .unwrap_or(t.resolved);
+        if let Some(root) = t.comments.first() {
+            out.push((t.id.clone(), root.id.clone()));
+            if !collapsed {
+                for c in &t.comments[1..] {
+                    out.push((t.id.clone(), c.id.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The (line, side) a new comment on this content row should anchor to.
+fn comment_target(app: &App, view: &FileView, idx: usize) -> Option<(u32, DiffSide)> {
+    let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+    let row_target = |r: &DiffRow, prefer_left: bool| -> Option<(u32, DiffSide)> {
+        match r.kind {
+            RowKind::Del => r.old_line.map(|l| (l, DiffSide::Left)),
+            RowKind::Add => r.new_line.map(|l| (l, DiffSide::Right)),
+            RowKind::Context => {
+                if prefer_left {
+                    // Context is identical on both sides; GitHub anchors
+                    // context comments on the right.
+                    r.new_line.map(|l| (l, DiffSide::Right))
+                } else {
+                    r.new_line.map(|l| (l, DiffSide::Right))
+                }
+            }
+        }
+    };
+    if app.files.split {
+        let split = split_rows(&view.diff.rows, &display);
+        let sr = split.get(idx)?;
+        let (primary, fallback) = if app.files.pane == Pane::Left {
+            (sr.left, sr.right)
+        } else {
+            (sr.right, sr.left)
+        };
+        let r = primary.or(fallback)?;
+        row_target(&view.diff.rows[r], app.files.pane == Pane::Left)
+    } else {
+        match display.get(idx)? {
+            DisplayRow::Row(r) => row_target(&view.diff.rows[*r], false),
+            DisplayRow::Gap { .. } => None,
+        }
+    }
+}
+
+fn content_len(app: &App, view: &FileView) -> usize {
+    let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+    if app.files.split {
+        split_rows(&view.diff.rows, &display).len()
+    } else {
+        display.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key handling
+// ---------------------------------------------------------------------------
+
+pub fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    match key.code {
+        KeyCode::Tab => {
+            app.files.pane = match (app.files.pane, app.files.split) {
+                (Pane::Tree, false) => Pane::Content,
+                (Pane::Content, _) => Pane::Tree,
+                (Pane::Tree, true) => Pane::Left,
+                (Pane::Left, _) => Pane::Right,
+                (Pane::Right, _) => Pane::Tree,
+            };
+            None
+        }
+        KeyCode::Char('v') => {
+            toggle_split(app);
+            None
+        }
+        KeyCode::Char('x') => {
+            let path = match tree_rows(app).get(app.files.tree_sel) {
+                Some(TreeRow::File { index, .. }) if app.files.pane == Pane::Tree => {
+                    Some(app.data.files[*index].path.clone())
+                }
+                _ => app.files.current.clone(),
+            };
+            if let Some(path) = path {
+                let viewed = app
+                    .data
+                    .files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .map(|f| f.viewed)
+                    .unwrap_or(false);
+                return Some(Action::Api(ApiOp::SetViewed {
+                    path,
+                    viewed: !viewed,
+                }));
+            }
+            None
+        }
+        _ if app.files.pane == Pane::Tree => tree_key(app, key),
+        _ => content_key(app, key),
+    }
+}
+
+fn toggle_split(app: &mut App) {
+    // Remap the cursor so it stays on the same diff row across the toggle.
+    let path = app.files.current.clone();
+    let to_split = !app.files.split;
+    if let Some(view) = path.as_ref().and_then(|p| app.files.cache.get_mut(p)) {
+        let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+        let split = split_rows(&view.diff.rows, &display);
+        if to_split {
+            if let Some(DisplayRow::Row(r)) = display.get(view.cursor)
+                && let Some(pos) = split
+                    .iter()
+                    .position(|s| s.left == Some(*r) || s.right == Some(*r))
+            {
+                view.cursor = pos;
+            }
+        } else if let Some(sr) = split.get(view.cursor)
+            && let Some(r) = sr.right.or(sr.left)
+            && let Some(pos) = display.iter().position(|d| *d == DisplayRow::Row(r))
+        {
+            view.cursor = pos;
+        }
+    }
+    app.files.split = to_split;
+    app.files.pane = match (app.files.pane, to_split) {
+        (Pane::Content, true) => Pane::Left,
+        (Pane::Left | Pane::Right, false) => Pane::Content,
+        (p, _) => p,
+    };
+}
+
+fn tree_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    let rows = tree_rows(app);
+    if rows.is_empty() {
+        return None;
+    }
+    match key.code {
+        KeyCode::Down => {
+            app.files.tree_sel = (app.files.tree_sel + 1).min(rows.len() - 1);
+        }
+        KeyCode::Up => {
+            app.files.tree_sel = app.files.tree_sel.saturating_sub(1);
+        }
+        KeyCode::Left => {
+            if let Some(TreeRow::Dir { path, .. }) = rows.get(app.files.tree_sel) {
+                app.files.collapsed_dirs.insert(path.clone());
+            }
+        }
+        KeyCode::Right => {
+            if let Some(TreeRow::Dir { path, .. }) = rows.get(app.files.tree_sel) {
+                app.files.collapsed_dirs.remove(path);
+            }
+        }
+        _ => return None,
+    }
+    // Showing follows the sidebar selection.
+    let rows = tree_rows(app);
+    if let Some(TreeRow::File { index, .. }) = rows.get(app.files.tree_sel) {
+        let path = app.data.files[*index].path.clone();
+        app.files.current = Some(path);
+    }
+    None
+}
+
+fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    let path = app.files.current.clone()?;
+    ensure_loaded(app, &path);
+    let anchor_map = {
+        let view = app.files.cache.get(&path)?;
+        anchors(&app.data, &path, &view.diff)
+    };
+
+    // Sub-mode: navigating existing threads on the cursor line.
+    let in_threads = app.files.cache.get(&path)?.in_threads;
+    if in_threads {
+        return thread_mode_key(app, &path, &anchor_map, key);
+    }
+
+    let len = {
+        let view = app.files.cache.get(&path)?;
+        content_len(app, view)
+    };
+    match key.code {
+        KeyCode::Down | KeyCode::Up => {
+            let view = app.files.cache.get_mut(&path)?;
+            if key.code == KeyCode::Down {
+                view.cursor = (view.cursor + 1).min(len.saturating_sub(1));
+            } else {
+                view.cursor = view.cursor.saturating_sub(1);
+            }
+        }
+        KeyCode::PageDown | KeyCode::PageUp => {
+            let view = app.files.cache.get_mut(&path)?;
+            let step = 20;
+            if key.code == KeyCode::PageDown {
+                view.cursor = (view.cursor + step).min(len.saturating_sub(1));
+            } else {
+                view.cursor = view.cursor.saturating_sub(step);
+            }
+        }
+        KeyCode::Right => {
+            // Expand a fold under the cursor.
+            let split_mode = app.files.split;
+            let view = app.files.cache.get_mut(&path)?;
+            let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+            let gap = if split_mode {
+                split_rows(&view.diff.rows, &display)
+                    .get(view.cursor)
+                    .and_then(|s| s.gap.map(|(g, _)| g))
+            } else {
+                match display.get(view.cursor) {
+                    Some(DisplayRow::Gap { gap, .. }) => Some(*gap),
+                    _ => None,
+                }
+            };
+            if let Some(g) = gap {
+                view.expanded.insert(g);
+            }
+        }
+        KeyCode::Enter => {
+            let (threads, gap) = {
+                let view = app.files.cache.get(&path)?;
+                let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+                let gap = if app.files.split {
+                    split_rows(&view.diff.rows, &display)
+                        .get(view.cursor)
+                        .and_then(|s| s.gap.map(|(g, _)| g))
+                } else {
+                    match display.get(view.cursor) {
+                        Some(DisplayRow::Gap { gap, .. }) => Some(*gap),
+                        _ => None,
+                    }
+                };
+                let threads = threads_at(app, view, &anchor_map, view.cursor);
+                (threads, gap)
+            };
+            if let Some(g) = gap {
+                // Enter on a fold marker expands it too.
+                app.files.cache.get_mut(&path)?.expanded.insert(g);
+            } else if threads.is_empty() {
+                open_new_thread(app, &path);
+            } else {
+                let first = {
+                    let view = app.files.cache.get(&path)?;
+                    thread_items(app, view, &threads).into_iter().next()
+                };
+                let view = app.files.cache.get_mut(&path)?;
+                view.in_threads = true;
+                view.thread_sel = first;
+            }
+        }
+        _ => return None,
+    }
+    None
+}
+
+fn open_new_thread(app: &mut App, path: &str) {
+    let target = {
+        let Some(view) = app.files.cache.get(path) else {
+            return;
+        };
+        comment_target(app, view, view.cursor)
+    };
+    match target {
+        Some((line, side)) => {
+            let side_label = if side == DiffSide::Left { "old" } else { "new" };
+            app.open_compose(
+                ComposeIntent::NewThread {
+                    path: path.to_string(),
+                    line,
+                    side,
+                },
+                format!("New review comment on {path}:{line} ({side_label}) — pending"),
+                String::new(),
+            );
+        }
+        None => app.notify("This line cannot receive a comment."),
+    }
+}
+
+fn thread_mode_key(
+    app: &mut App,
+    path: &str,
+    anchor_map: &HashMap<usize, Vec<usize>>,
+    key: KeyEvent,
+) -> Option<Action> {
+    let (items, sel) = {
+        let view = app.files.cache.get(path)?;
+        let threads = threads_at(app, view, anchor_map, view.cursor);
+        (thread_items(app, view, &threads), view.thread_sel.clone())
+    };
+    match key.code {
+        KeyCode::Esc => {
+            let view = app.files.cache.get_mut(path)?;
+            if view.thread_sel.take().is_none() {
+                view.in_threads = false;
+            }
+        }
+        KeyCode::Down | KeyCode::Up => {
+            if items.is_empty() {
+                let view = app.files.cache.get_mut(path)?;
+                view.in_threads = false;
+                return content_key(app, key);
+            }
+            let idx = sel.as_ref().and_then(|s| items.iter().position(|i| i == s));
+            let next = match idx {
+                None => 0,
+                Some(i) => {
+                    if key.code == KeyCode::Down {
+                        (i + 1).min(items.len() - 1)
+                    } else {
+                        i.saturating_sub(1)
+                    }
+                }
+            };
+            app.files.cache.get_mut(path)?.thread_sel = Some(items[next].clone());
+        }
+        KeyCode::Left => {
+            if let Some((tid, _)) = sel {
+                let root = app
+                    .data
+                    .thread(&tid)
+                    .and_then(|t| t.comments.first())
+                    .map(|c| c.id.clone());
+                let view = app.files.cache.get_mut(path)?;
+                view.collapse_override.insert(tid.clone(), true);
+                if let Some(root) = root {
+                    view.thread_sel = Some((tid, root));
+                }
+            }
+        }
+        KeyCode::Right => {
+            if let Some((tid, _)) = sel {
+                app.files
+                    .cache
+                    .get_mut(path)?
+                    .collapse_override
+                    .insert(tid, false);
+            }
+        }
+        KeyCode::Enter => match sel {
+            Some((tid, _)) => {
+                let title = app
+                    .data
+                    .thread(&tid)
+                    .map(|t| {
+                        format!(
+                            "Reply to thread on {}{}",
+                            t.path,
+                            t.line.map(|l| format!(":{l}")).unwrap_or_default()
+                        )
+                    })
+                    .unwrap_or_else(|| "Reply".into());
+                app.open_compose(
+                    ComposeIntent::Reply { thread_id: tid },
+                    title,
+                    String::new(),
+                );
+            }
+            None => open_new_thread(app, path),
+        },
+        KeyCode::Char('r') => {
+            if let Some((tid, _)) = sel {
+                let resolved = app.data.thread(&tid).map(|t| t.resolved).unwrap_or(false);
+                return Some(Action::Api(ApiOp::SetResolved {
+                    thread_id: tid,
+                    resolved: !resolved,
+                }));
+            }
+        }
+        KeyCode::Char('e') => {
+            if let Some((tid, cid)) = sel {
+                let comment = app
+                    .data
+                    .thread(&tid)
+                    .and_then(|t| t.comments.iter().find(|c| c.id == cid))
+                    .cloned();
+                if let Some(c) = comment {
+                    if c.can_edit {
+                        app.open_compose(
+                            ComposeIntent::Edit {
+                                kind: c.kind,
+                                id: c.id.clone(),
+                            },
+                            "Edit comment".into(),
+                            c.body.clone(),
+                        );
+                    } else {
+                        app.notify("You cannot edit this comment: it is not yours.");
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+pub fn key_hints(app: &App) -> Vec<(String, String)> {
+    if app.files.pane == Pane::Tree {
+        return vec![
+            ("↑↓".into(), "file".into()),
+            ("←→".into(), "fold dir".into()),
+            ("x".into(), "viewed".into()),
+            ("Tab".into(), "pane".into()),
+            ("v".into(), "split/inline".into()),
+        ];
+    }
+    let in_threads = app
+        .files
+        .current
+        .as_ref()
+        .and_then(|p| app.files.cache.get(p))
+        .map(|v| (v.in_threads, v.thread_sel.is_some()));
+    match in_threads {
+        Some((true, true)) => vec![
+            ("↑↓".into(), "comment".into()),
+            ("←→".into(), "collapse".into()),
+            ("Enter".into(), "reply".into()),
+            ("e".into(), "edit".into()),
+            ("r".into(), "resolve".into()),
+            ("Esc".into(), "deselect".into()),
+        ],
+        Some((true, false)) => vec![
+            ("Enter".into(), "new pending comment".into()),
+            ("↑↓".into(), "select comment".into()),
+            ("Esc".into(), "back to lines".into()),
+        ],
+        _ => vec![
+            ("↑↓".into(), "line".into()),
+            ("→".into(), "expand fold".into()),
+            ("Enter".into(), "comment".into()),
+            ("Tab".into(), "pane".into()),
+            ("v".into(), "split/inline".into()),
+            ("x".into(), "viewed".into()),
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+pub fn render(app: &mut App, f: &mut Frame, area: Rect) {
+    // Make sure the shown file is loaded (first render after startup).
+    if app.files.current.is_none() {
+        let rows = tree_rows(app);
+        if let Some(TreeRow::File { index, .. }) =
+            rows.iter().find(|r| matches!(r, TreeRow::File { .. }))
+        {
+            app.files.current = Some(app.data.files[*index].path.clone());
+            app.files.tree_sel = rows
+                .iter()
+                .position(|r| matches!(r, TreeRow::File { .. }))
+                .unwrap_or(0);
+        }
+    }
+    if let Some(path) = app.files.current.clone() {
+        ensure_loaded(app, &path);
+    }
+
+    let sidebar_w = (area.width / 4).clamp(24, 44).min(area.width);
+    let [side_area, content_area] =
+        Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(10)]).areas(area);
+
+    render_tree(app, f, side_area);
+    render_content(app, f, content_area);
+}
+
+fn render_tree(app: &mut App, f: &mut Frame, area: Rect) {
+    let active = app.files.pane == Pane::Tree;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if active {
+            Style::new().fg(SELECTED)
+        } else {
+            Style::new().fg(Color::DarkGray)
+        })
+        .title(" files ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = tree_rows(app);
+    app.files.tree_sel = app.files.tree_sel.min(rows.len().saturating_sub(1));
+    let viewport = inner.height as usize;
+    ensure_visible(&mut app.files.tree_scroll, app.files.tree_sel, 1, viewport);
+
+    let mut lines = Vec::new();
+    for (i, row) in rows
+        .iter()
+        .enumerate()
+        .skip(app.files.tree_scroll)
+        .take(viewport)
+    {
+        let selected = i == app.files.tree_sel;
+        let mut spans = Vec::new();
+        match row {
+            TreeRow::Dir { path, depth } => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let arrow = if app.files.collapsed_dirs.contains(path) {
+                    "▸"
+                } else {
+                    "▾"
+                };
+                spans.push(Span::raw("  ".repeat(*depth)));
+                spans.push(Span::styled(
+                    format!("{arrow} {name}/"),
+                    Style::new().fg(Color::Blue).bold(),
+                ));
+            }
+            TreeRow::File { index, depth } => {
+                let fc = &app.data.files[*index];
+                let name = fc.path.rsplit('/').next().unwrap_or(&fc.path);
+                spans.push(Span::raw("  ".repeat(*depth)));
+                spans.push(Span::styled(
+                    format!("{} ", fc.status.glyph()),
+                    Style::new().fg(match fc.status.glyph() {
+                        'A' => ADD_FG,
+                        'D' => DEL_FG,
+                        _ => Color::Yellow,
+                    }),
+                ));
+                let is_current = app.files.current.as_deref() == Some(fc.path.as_str());
+                spans.push(Span::styled(
+                    name.to_string(),
+                    if is_current {
+                        Style::new().bold()
+                    } else {
+                        Style::new()
+                    },
+                ));
+                spans.push(Span::styled(
+                    format!(" +{} -{}", fc.additions, fc.deletions),
+                    Style::new().fg(Color::DarkGray),
+                ));
+                if fc.viewed {
+                    spans.push(Span::styled(" ✓", Style::new().fg(ADD_FG)));
+                }
+            }
+        }
+        let mut line = Line::from(spans);
+        if selected {
+            line.style = Style::new().bg(if active {
+                CURSOR_BG
+            } else {
+                Color::Rgb(40, 40, 48)
+            });
+        }
+        lines.push(line);
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Pad-or-clip a span list to exactly `width` columns, with a base style
+/// applied underneath (e.g. diff tint / cursor background).
+fn fit_spans(spans: &[(Style, String)], width: usize, base: Style) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut w = 0;
+    for (style, text) in spans {
+        if w >= width {
+            break;
+        }
+        let tw = display_width(text);
+        let text = if w + tw > width {
+            truncate_width(text, width - w)
+        } else {
+            text.clone()
+        };
+        w += display_width(&text);
+        out.push(Span::styled(text, style.patch(base)));
+    }
+    if w < width {
+        out.push(Span::styled(" ".repeat(width - w), base));
+    }
+    out
+}
+
+fn styled_row(view: &FileView, row: &DiffRow) -> Vec<(Style, String)> {
+    match row.kind {
+        RowKind::Del => row
+            .old_line
+            .and_then(|l| view.hl_old.get(l as usize - 1).cloned())
+            .unwrap_or_default(),
+        _ => row
+            .new_line
+            .and_then(|l| view.hl_new.get(l as usize - 1).cloned())
+            .or_else(|| {
+                row.old_line
+                    .and_then(|l| view.hl_old.get(l as usize - 1).cloned())
+            })
+            .unwrap_or_default(),
+    }
+}
+
+struct ContentBlock {
+    lines: Vec<Line<'static>>,
+    /// Content-list index this block belongs to (for cursor tracking).
+    row: Option<usize>,
+    /// Set when this block is a thread comment: (thread id, comment id).
+    comment: Option<(String, String)>,
+}
+
+fn gap_line(hidden: usize, width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        truncate_width(
+            &format!(
+                "  ⋯ {hidden} unchanged line{} (→ to expand) ⋯",
+                if hidden == 1 { "" } else { "s" }
+            ),
+            width,
+        ),
+        Style::new().fg(Color::DarkGray).italic(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thread_blocks(
+    app: &App,
+    view: &FileView,
+    threads: &[usize],
+    row_idx: usize,
+    width: usize,
+) -> Vec<ContentBlock> {
+    let mut out = Vec::new();
+    let inner_w = width.saturating_sub(THREAD_INDENT.len());
+    for &ti in threads {
+        let t: &ReviewThread = &app.data.threads[ti];
+        let collapsed = view
+            .collapse_override
+            .get(&t.id)
+            .copied()
+            .unwrap_or(t.resolved);
+        let Some(root) = t.comments.first() else {
+            continue;
+        };
+        let sel_of = |cid: &str| {
+            view.in_threads
+                && view
+                    .thread_sel
+                    .as_ref()
+                    .is_some_and(|(st, sc)| st == &t.id && sc == cid)
+        };
+        let ghost = view.in_threads && view.thread_sel.is_none();
+        if collapsed {
+            let line = collapsed_thread_line(t, sel_of(&root.id), ghost, inner_w);
+            let mut spans = vec![Span::raw(THREAD_INDENT)];
+            spans.extend(line.spans);
+            out.push(ContentBlock {
+                lines: vec![Line::from(spans)],
+                row: Some(row_idx),
+                comment: Some((t.id.clone(), root.id.clone())),
+            });
+            continue;
+        }
+        for (ci, c) in t.comments.iter().enumerate() {
+            let bar = bar_color(sel_of(&c.id), ghost, c.pending, t.resolved);
+            let mut lines = comment_lines(c, &app.author_badges(c), inner_w, bar, None);
+            if ci == 0
+                && t.resolved
+                && let Some(first) = lines.first_mut()
+            {
+                first
+                    .spans
+                    .push(Span::styled("  [resolved]", Style::new().fg(GHOST)));
+            }
+            let lines: Vec<Line> = lines
+                .into_iter()
+                .map(|mut l| {
+                    l.spans.insert(0, Span::raw(THREAD_INDENT));
+                    l
+                })
+                .collect();
+            out.push(ContentBlock {
+                lines,
+                row: Some(row_idx),
+                comment: Some((t.id.clone(), c.id.clone())),
+            });
+        }
+    }
+    out
+}
+
+fn render_content(app: &mut App, f: &mut Frame, area: Rect) {
+    let split_mode = app.files.split;
+    let pane = app.files.pane;
+    let title = if split_mode {
+        let l = if pane == Pane::Left {
+            " [old] "
+        } else {
+            " old "
+        };
+        let r = if pane == Pane::Right {
+            " [new] "
+        } else {
+            " new "
+        };
+        format!("{l}│{r}")
+    } else if pane == Pane::Content {
+        " [changes] ".to_string()
+    } else {
+        " changes ".to_string()
+    };
+    let active = matches!(pane, Pane::Content | Pane::Left | Pane::Right);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if active {
+            Style::new().fg(SELECTED)
+        } else {
+            Style::new().fg(Color::DarkGray)
+        })
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let Some(path) = app.files.current.clone() else {
+        f.render_widget(
+            Paragraph::new(Line::from("No file selected.").centered()),
+            inner,
+        );
+        return;
+    };
+    // Header line with the path inside the border title area is too long;
+    // draw it as the block's bottom title instead.
+    let width = inner.width as usize;
+    let viewport = (inner.height as usize).saturating_sub(1);
+    let head_line = {
+        let fc = app.data.files.iter().find(|f| f.path == path);
+        let extra = fc
+            .map(|fc| {
+                let mut s = format!(" +{} -{}", fc.additions, fc.deletions);
+                if let Some(old) = &fc.old_path {
+                    s.push_str(&format!("  (from {old})"));
+                }
+                if fc.viewed {
+                    s.push_str("  viewed ✓");
+                }
+                s
+            })
+            .unwrap_or_default();
+        Line::from(vec![
+            Span::styled(
+                truncate_width(&path, width.saturating_sub(display_width(&extra))),
+                Style::new().bold(),
+            ),
+            Span::styled(extra, Style::new().fg(Color::DarkGray)),
+        ])
+    };
+
+    let Some(view) = app.files.cache.get(&path) else {
+        return;
+    };
+    if let Some(msg) = &view.message {
+        let mut lines = vec![head_line, Line::raw("")];
+        for row in wrap_text(msg, width) {
+            lines.push(Line::from(row));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+
+    let anchor_map = anchors(&app.data, &path, &view.diff);
+    let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+    let blocks = if split_mode {
+        build_split_blocks(app, view, &display, &anchor_map, width)
+    } else {
+        build_inline_blocks(app, view, &display, &anchor_map, width)
+    };
+
+    // Scroll bookkeeping against block layout.
+    let heights: Vec<usize> = blocks.iter().map(|b| b.lines.len()).collect();
+    let total: usize = heights.iter().sum();
+    let cursor = view.cursor;
+    let thread_sel = view.thread_sel.clone();
+    let in_threads = view.in_threads;
+    let mut scroll = view.scroll;
+    let mut y = 0;
+    for (b, h) in blocks.iter().zip(&heights) {
+        let is_target = if in_threads {
+            match (&thread_sel, &b.comment) {
+                (Some(sel), Some(c)) => sel == c,
+                (None, _) => b.row == Some(cursor) && b.comment.is_none(),
+                _ => false,
+            }
+        } else {
+            b.row == Some(cursor) && b.comment.is_none()
+        };
+        if is_target {
+            ensure_visible(&mut scroll, y, *h, viewport);
+            break;
+        }
+        y += h;
+    }
+    scroll = scroll.min(total.saturating_sub(viewport));
+    if let Some(view) = app.files.cache.get_mut(&path) {
+        view.scroll = scroll;
+    }
+
+    let mut lines = vec![head_line];
+    let mut emitted = 0;
+    let mut skip = scroll;
+    'outer: for b in &blocks {
+        for line in &b.lines {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if emitted >= viewport {
+                break 'outer;
+            }
+            lines.push(line.clone());
+            emitted += 1;
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn build_inline_blocks(
+    app: &App,
+    view: &FileView,
+    display: &[DisplayRow],
+    anchor_map: &HashMap<usize, Vec<usize>>,
+    width: usize,
+) -> Vec<ContentBlock> {
+    let gutter = (view.diff.new_lines.len().max(view.diff.old_lines.len()) as f32)
+        .log10()
+        .floor() as usize
+        + 1;
+    let gutter = gutter.max(3);
+    let mut out = Vec::new();
+    for (idx, d) in display.iter().enumerate() {
+        let cursor_here = app.files.pane == Pane::Content && !view.in_threads && idx == view.cursor;
+        match d {
+            DisplayRow::Gap { hidden, .. } => {
+                let mut line = gap_line(*hidden, width);
+                if cursor_here {
+                    line.style = Style::new().bg(CURSOR_BG);
+                }
+                out.push(ContentBlock {
+                    lines: vec![line],
+                    row: Some(idx),
+                    comment: None,
+                });
+            }
+            DisplayRow::Row(r) => {
+                let row = &view.diff.rows[*r];
+                let (marker, base) = match row.kind {
+                    RowKind::Add => ("+", Style::new().bg(ADD_BG)),
+                    RowKind::Del => ("-", Style::new().bg(DEL_BG)),
+                    RowKind::Context => (" ", Style::new()),
+                };
+                let base = if cursor_here {
+                    Style::new().bg(CURSOR_BG)
+                } else {
+                    base
+                };
+                let threads = anchor_map.get(r);
+                let mark = if threads.is_some() { "●" } else { " " };
+                let old = row
+                    .old_line
+                    .map(|l| format!("{l:>gutter$}"))
+                    .unwrap_or_else(|| " ".repeat(gutter));
+                let new = row
+                    .new_line
+                    .map(|l| format!("{l:>gutter$}"))
+                    .unwrap_or_else(|| " ".repeat(gutter));
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{old} {new} "),
+                        Style::new().fg(Color::DarkGray).patch(base),
+                    ),
+                    Span::styled(mark.to_string(), Style::new().fg(Color::Yellow).patch(base)),
+                    Span::styled(
+                        marker.to_string(),
+                        Style::new()
+                            .fg(match row.kind {
+                                RowKind::Add => ADD_FG,
+                                RowKind::Del => DEL_FG,
+                                RowKind::Context => Color::DarkGray,
+                            })
+                            .patch(base),
+                    ),
+                ];
+                let used: usize = 2 * gutter + 3;
+                spans.extend(fit_spans(
+                    &styled_row(view, row),
+                    width.saturating_sub(used),
+                    base,
+                ));
+                out.push(ContentBlock {
+                    lines: vec![Line::from(spans)],
+                    row: Some(idx),
+                    comment: None,
+                });
+                if let Some(threads) = threads {
+                    out.extend(thread_blocks(app, view, threads, idx, width));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_split_blocks(
+    app: &App,
+    view: &FileView,
+    display: &[DisplayRow],
+    anchor_map: &HashMap<usize, Vec<usize>>,
+    width: usize,
+) -> Vec<ContentBlock> {
+    let split = split_rows(&view.diff.rows, display);
+    let gutter = (view.diff.new_lines.len().max(view.diff.old_lines.len()) as f32)
+        .log10()
+        .floor() as usize
+        + 1;
+    let gutter = gutter.max(3);
+    let half = width.saturating_sub(1) / 2;
+    let mut out = Vec::new();
+    for (idx, sr) in split.iter().enumerate() {
+        let cursor_here = !view.in_threads
+            && matches!(app.files.pane, Pane::Left | Pane::Right)
+            && idx == view.cursor;
+        if let Some((_, hidden)) = sr.gap {
+            let mut line = gap_line(hidden, width);
+            if cursor_here {
+                line.style = Style::new().bg(CURSOR_BG);
+            }
+            out.push(ContentBlock {
+                lines: vec![line],
+                row: Some(idx),
+                comment: None,
+            });
+            continue;
+        }
+        let mut spans = Vec::new();
+        let side_spans = |row_idx: Option<usize>, left: bool| -> Vec<Span<'static>> {
+            let pane_active = if left {
+                app.files.pane == Pane::Left
+            } else {
+                app.files.pane == Pane::Right
+            };
+            match row_idx {
+                Some(r) => {
+                    let row = &view.diff.rows[r];
+                    let (marker, tint) = match row.kind {
+                        RowKind::Add => ("+", Style::new().bg(ADD_BG)),
+                        RowKind::Del => ("-", Style::new().bg(DEL_BG)),
+                        RowKind::Context => (" ", Style::new()),
+                    };
+                    let base = if cursor_here && pane_active {
+                        Style::new().bg(CURSOR_BG)
+                    } else {
+                        tint
+                    };
+                    let n = if left { row.old_line } else { row.new_line };
+                    let num = n
+                        .map(|l| format!("{l:>gutter$}"))
+                        .unwrap_or_else(|| " ".repeat(gutter));
+                    let has_thread = anchor_map.contains_key(&r);
+                    let mark = if has_thread { "●" } else { " " };
+                    let mut s = vec![
+                        Span::styled(
+                            format!("{num} "),
+                            Style::new().fg(Color::DarkGray).patch(base),
+                        ),
+                        Span::styled(mark.to_string(), Style::new().fg(Color::Yellow).patch(base)),
+                        Span::styled(
+                            marker.to_string(),
+                            Style::new()
+                                .fg(match row.kind {
+                                    RowKind::Add => ADD_FG,
+                                    RowKind::Del => DEL_FG,
+                                    RowKind::Context => Color::DarkGray,
+                                })
+                                .patch(base),
+                        ),
+                    ];
+                    let used = gutter + 3;
+                    s.extend(fit_spans(
+                        &styled_row(view, row),
+                        half.saturating_sub(used),
+                        base,
+                    ));
+                    s
+                }
+                None => {
+                    let base = if cursor_here && pane_active {
+                        Style::new().bg(CURSOR_BG)
+                    } else {
+                        Style::new().bg(Color::Rgb(28, 28, 34))
+                    };
+                    vec![Span::styled(" ".repeat(half), base)]
+                }
+            }
+        };
+        spans.extend(side_spans(sr.left, true));
+        spans.push(Span::styled("│", Style::new().fg(Color::DarkGray)));
+        spans.extend(side_spans(sr.right, false));
+        out.push(ContentBlock {
+            lines: vec![Line::from(spans)],
+            row: Some(idx),
+            comment: None,
+        });
+        // Threads anchored on either side render under the pair, full width.
+        let mut threads: Vec<usize> = Vec::new();
+        for side in [sr.left, sr.right] {
+            if let Some(r) = side
+                && let Some(v) = anchor_map.get(&r)
+            {
+                for t in v {
+                    if !threads.contains(t) {
+                        threads.push(*t);
+                    }
+                }
+            }
+        }
+        if !threads.is_empty() {
+            out.extend(thread_blocks(app, view, &threads, idx, width));
+        }
+    }
+    out
+}
