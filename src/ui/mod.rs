@@ -7,7 +7,8 @@ pub mod files;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseEvent, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::{execute, terminal::supports_keyboard_enhancement};
@@ -86,6 +87,10 @@ pub enum Overlay {
     ReplyChoice {
         resume: ComposeState,
     },
+    ConfirmDelete {
+        kind: CommentKind,
+        id: String,
+    },
     Notify {
         msg: String,
         resume: Option<ComposeState>,
@@ -113,6 +118,10 @@ pub enum ApiOp {
         id: String,
         body: String,
     },
+    DeleteComment {
+        kind: CommentKind,
+        id: String,
+    },
     SetResolved {
         thread_id: String,
         resolved: bool,
@@ -137,6 +146,7 @@ impl ApiOp {
             ApiOp::Reply { .. } => "Posting reply...",
             ApiOp::NewThread { .. } => "Adding pending review comment...",
             ApiOp::EditComment { .. } => "Saving edit...",
+            ApiOp::DeleteComment { .. } => "Deleting comment...",
             ApiOp::SetResolved { .. } => "Updating thread...",
             ApiOp::SubmitReview { .. } => "Submitting review...",
             ApiOp::SetViewed { .. } => "Updating viewed state...",
@@ -150,9 +160,9 @@ pub enum Action {
     Api(ApiOp),
 }
 
-pub struct App {
+pub struct App<B: Backend> {
     pub rt: Runtime,
-    pub backend: Box<dyn Backend>,
+    pub backend: B,
     pub data: PrData,
     pub view: View,
     pub details: DetailsState,
@@ -163,7 +173,7 @@ pub struct App {
     pub highlighter: Highlighter,
 }
 
-pub fn run(rt: Runtime, backend: Box<dyn Backend>) -> Result<()> {
+pub fn run<B: Backend>(rt: Runtime, backend: B) -> Result<()> {
     let mut terminal = ratatui::init();
     let shift_enter = matches!(supports_keyboard_enhancement(), Ok(true));
     if shift_enter {
@@ -172,7 +182,9 @@ pub fn run(rt: Runtime, backend: Box<dyn Backend>) -> Result<()> {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
     }
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
     let result = run_inner(&mut terminal, rt, backend, shift_enter);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     if shift_enter {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
@@ -180,10 +192,10 @@ pub fn run(rt: Runtime, backend: Box<dyn Backend>) -> Result<()> {
     result
 }
 
-fn run_inner(
+fn run_inner<B: Backend>(
     terminal: &mut DefaultTerminal,
     rt: Runtime,
-    mut backend: Box<dyn Backend>,
+    mut backend: B,
     shift_enter: bool,
 ) -> Result<()> {
     draw_splash(terminal, "Loading pull request...")?;
@@ -200,16 +212,23 @@ fn run_inner(
         shift_enter,
         highlighter: Highlighter::new(),
     };
+    // Baseline for head-change detection: without this, the first refresh
+    // would wrongly invalidate all per-file view state.
+    app.files.last_head = app.data.head.clone();
     loop {
         terminal.draw(|f| app.render(f))?;
-        if let Event::Key(key) = event::read()?
-            && (key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat)
-        {
-            match app.handle_key(key) {
-                Some(Action::Quit) => break,
-                Some(Action::Api(op)) => app.execute_api(terminal, op)?,
-                None => {}
+        match event::read()? {
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
+            {
+                match app.handle_key(key) {
+                    Some(Action::Quit) => break,
+                    Some(Action::Api(op)) => app.execute_api(terminal, op)?,
+                    None => {}
+                }
             }
+            Event::Mouse(me) => app.handle_mouse(me),
+            _ => {}
         }
     }
     Ok(())
@@ -225,7 +244,7 @@ fn draw_splash(terminal: &mut DefaultTerminal, msg: &str) -> Result<()> {
     Ok(())
 }
 
-impl App {
+impl<B: Backend> App<B> {
     // -------------------------------------------------------------------
     // Key handling
     // -------------------------------------------------------------------
@@ -261,6 +280,43 @@ impl App {
                 View::Details => details::handle_key(self, key),
                 View::Files => files::handle_key(self, key),
             },
+        }
+    }
+
+    fn handle_mouse(&mut self, me: MouseEvent) {
+        if self.overlay.is_some() || self.busy.is_some() {
+            return;
+        }
+        let down = match me.kind {
+            MouseEventKind::ScrollDown => true,
+            MouseEventKind::ScrollUp => false,
+            _ => return,
+        };
+        match self.view {
+            View::Details => {
+                // Free scrolling; render clamps to the content height.
+                self.details.scroll = if down {
+                    self.details.scroll.saturating_add(3)
+                } else {
+                    self.details.scroll.saturating_sub(3)
+                };
+            }
+            View::Files => files::handle_scroll(self, me.column, me.row, down),
+        }
+    }
+
+    /// Ask for confirmation before deleting `c`, or explain why it can't be.
+    pub fn request_delete(&mut self, c: &Comment) {
+        match c.kind {
+            CommentKind::PrBody => self.notify("The PR description cannot be deleted."),
+            CommentKind::ReviewBody => self.notify("Review summaries cannot be deleted."),
+            _ if !c.can_delete => self.notify("You cannot delete this comment: it is not yours."),
+            _ => {
+                self.overlay = Some(Overlay::ConfirmDelete {
+                    kind: c.kind,
+                    id: c.id.clone(),
+                });
+            }
         }
     }
 
@@ -306,6 +362,12 @@ impl App {
                     self.overlay = Some(Overlay::Compose(resume));
                     None
                 }
+            },
+            Overlay::ConfirmDelete { kind, id } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    Some(Action::Api(ApiOp::DeleteComment { kind, id }))
+                }
+                _ => None,
             },
             Overlay::ReplyChoice { resume } => {
                 let thread_id = match &resume.intent {
@@ -495,6 +557,9 @@ impl App {
             ApiOp::EditComment { kind, id, body } => {
                 self.rt.block_on(self.backend.edit_comment(*kind, id, body))
             }
+            ApiOp::DeleteComment { kind, id } => {
+                self.rt.block_on(self.backend.delete_comment(*kind, id))
+            }
             ApiOp::SetResolved {
                 thread_id,
                 resolved,
@@ -667,6 +732,10 @@ impl App {
                 ("y/Enter".into(), "discard".into()),
                 ("n/Esc".into(), "keep writing".into()),
             ],
+            Some(Overlay::ConfirmDelete { .. }) => vec![
+                ("y/Enter".into(), "delete".into()),
+                ("n/Esc".into(), "cancel".into()),
+            ],
             Some(Overlay::ReplyChoice { .. }) => vec![
                 ("Enter/i".into(), "post now".into()),
                 (
@@ -718,6 +787,19 @@ impl App {
                         "Discard what you have written so far?",
                         "",
                         "y/Enter: discard    n/Esc: keep writing",
+                    ],
+                    Color::Red,
+                );
+            }
+            Some(Overlay::ConfirmDelete { .. }) => {
+                render_dialog(
+                    f,
+                    body,
+                    "Delete comment?",
+                    &[
+                        "Permanently delete this comment?",
+                        "",
+                        "y/Enter: delete    n/Esc: cancel",
                     ],
                     Color::Red,
                 );

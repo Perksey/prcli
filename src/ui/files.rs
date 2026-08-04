@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use crate::backend::{DiffSide, FileContent, FileSide, PrData, ReviewThread};
+use crate::backend::{Backend, DiffSide, FileContent, FileSide, PrData, ReviewThread};
 use crate::diff::{DiffRow, DisplayRow, FileDiff, RowKind, display_rows, split_rows};
 use crate::highlight::StyledLine;
 
@@ -42,6 +42,9 @@ pub struct FileView {
     pub expanded: HashSet<usize>,
     pub cursor: usize,
     pub scroll: usize,
+    /// Set on keyboard navigation: the next render scrolls the cursor (or
+    /// selected thread comment) into view. Wheel scrolling leaves it unset.
+    pub snap: bool,
     /// Horizontal scroll of the code panes, in display columns.
     pub hscroll: usize,
     /// Widest code line, used to bound horizontal scrolling.
@@ -61,6 +64,9 @@ pub struct FilesState {
     pub current: Option<String>,
     pub cache: HashMap<String, FileView>,
     pub last_head: String,
+    /// Last-rendered pane rectangles, used to route mouse-wheel events.
+    pub side_rect: Rect,
+    pub content_rect: Rect,
 }
 
 impl FilesState {
@@ -74,11 +80,13 @@ impl FilesState {
             current: None,
             cache: HashMap::new(),
             last_head: String::new(),
+            side_rect: Rect::default(),
+            content_rect: Rect::default(),
         }
     }
 }
 
-pub fn reconcile(app: &mut App) {
+pub fn reconcile<B: Backend>(app: &mut App<B>) {
     if app.files.last_head != app.data.head {
         app.files.last_head = app.data.head.clone();
         app.files.cache.clear();
@@ -164,7 +172,7 @@ pub fn build_tree(paths: &[&str], collapsed: &HashSet<String>) -> Vec<TreeRow> {
     out
 }
 
-fn tree_rows(app: &App) -> Vec<TreeRow> {
+fn tree_rows<B: Backend>(app: &App<B>) -> Vec<TreeRow> {
     let paths: Vec<&str> = app.data.files.iter().map(|f| f.path.as_str()).collect();
     build_tree(&paths, &app.files.collapsed_dirs)
 }
@@ -173,7 +181,7 @@ fn tree_rows(app: &App) -> Vec<TreeRow> {
 // File loading
 // ---------------------------------------------------------------------------
 
-fn ensure_loaded(app: &mut App, path: &str) {
+fn ensure_loaded<B: Backend>(app: &mut App<B>, path: &str) {
     if app.files.cache.contains_key(path) {
         return;
     }
@@ -215,6 +223,7 @@ fn ensure_loaded(app: &mut App, path: &str) {
                 expanded: HashSet::new(),
                 cursor: 0,
                 scroll: 0,
+                snap: false,
                 hscroll: 0,
                 max_line_width,
                 in_threads: false,
@@ -235,6 +244,7 @@ fn error_view(message: String) -> FileView {
         expanded: HashSet::new(),
         cursor: 0,
         scroll: 0,
+        snap: false,
         hscroll: 0,
         max_line_width: 0,
         in_threads: false,
@@ -274,8 +284,8 @@ fn anchors(data: &PrData, path: &str, diff: &FileDiff) -> HashMap<usize, Vec<usi
 }
 
 /// Threads anchored at the given content-list index (inline row or split row).
-fn threads_at(
-    app: &App,
+fn threads_at<B: Backend>(
+    app: &App<B>,
     view: &FileView,
     anchor_map: &HashMap<usize, Vec<usize>>,
     idx: usize,
@@ -309,7 +319,11 @@ fn threads_at(
 
 /// Flattened (thread id, comment id) pairs navigable at a row, honoring
 /// per-thread collapse state.
-fn thread_items(app: &App, view: &FileView, threads: &[usize]) -> Vec<(String, String)> {
+fn thread_items<B: Backend>(
+    app: &App<B>,
+    view: &FileView,
+    threads: &[usize],
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for &ti in threads {
         let t = &app.data.threads[ti];
@@ -331,7 +345,11 @@ fn thread_items(app: &App, view: &FileView, threads: &[usize]) -> Vec<(String, S
 }
 
 /// The (line, side) a new comment on this content row should anchor to.
-fn comment_target(app: &App, view: &FileView, idx: usize) -> Option<(u32, DiffSide)> {
+fn comment_target<B: Backend>(
+    app: &App<B>,
+    view: &FileView,
+    idx: usize,
+) -> Option<(u32, DiffSide)> {
     let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
     let row_target = |r: &DiffRow, prefer_left: bool| -> Option<(u32, DiffSide)> {
         match r.kind {
@@ -366,7 +384,7 @@ fn comment_target(app: &App, view: &FileView, idx: usize) -> Option<(u32, DiffSi
     }
 }
 
-fn content_len(app: &App, view: &FileView) -> usize {
+fn content_len<B: Backend>(app: &App<B>, view: &FileView) -> usize {
     let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
     if app.files.split {
         split_rows(&view.diff.rows, &display).len()
@@ -379,7 +397,7 @@ fn content_len(app: &App, view: &FileView) -> usize {
 // Key handling
 // ---------------------------------------------------------------------------
 
-pub fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Tab => {
             app.files.pane = match (app.files.pane, app.files.split) {
@@ -422,7 +440,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     }
 }
 
-fn toggle_split(app: &mut App) {
+fn toggle_split<B: Backend>(app: &mut App<B>) {
     // Remap the cursor so it stays on the same diff row across the toggle.
     let path = app.files.current.clone();
     let to_split = !app.files.split;
@@ -452,7 +470,7 @@ fn toggle_split(app: &mut App) {
     };
 }
 
-fn tree_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+fn tree_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
     let rows = tree_rows(app);
     if rows.is_empty() {
         return None;
@@ -485,7 +503,7 @@ fn tree_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     None
 }
 
-fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+fn content_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
     let path = app.files.current.clone()?;
     ensure_loaded(app, &path);
     let anchor_map = {
@@ -506,6 +524,7 @@ fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Down | KeyCode::Up => {
             let view = app.files.cache.get_mut(&path)?;
+            view.snap = true;
             if key.code == KeyCode::Down {
                 view.cursor = (view.cursor + 1).min(len.saturating_sub(1));
             } else {
@@ -515,6 +534,7 @@ fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         KeyCode::PageDown | KeyCode::PageUp => {
             let view = app.files.cache.get_mut(&path)?;
             let step = 20;
+            view.snap = true;
             if key.code == KeyCode::PageDown {
                 view.cursor = (view.cursor + step).min(len.saturating_sub(1));
             } else {
@@ -577,6 +597,7 @@ fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
                 };
                 let view = app.files.cache.get_mut(&path)?;
                 view.in_threads = true;
+                view.snap = true;
                 view.thread_sel = first;
             }
         }
@@ -585,7 +606,7 @@ fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     None
 }
 
-fn open_new_thread(app: &mut App, path: &str) {
+fn open_new_thread<B: Backend>(app: &mut App<B>, path: &str) {
     let target = {
         let Some(view) = app.files.cache.get(path) else {
             return;
@@ -609,8 +630,8 @@ fn open_new_thread(app: &mut App, path: &str) {
     }
 }
 
-fn thread_mode_key(
-    app: &mut App,
+fn thread_mode_key<B: Backend>(
+    app: &mut App<B>,
     path: &str,
     anchor_map: &HashMap<usize, Vec<usize>>,
     key: KeyEvent,
@@ -644,7 +665,9 @@ fn thread_mode_key(
                     }
                 }
             };
-            app.files.cache.get_mut(path)?.thread_sel = Some(items[next].clone());
+            let view = app.files.cache.get_mut(path)?;
+            view.snap = true;
+            view.thread_sel = Some(items[next].clone());
         }
         KeyCode::Left => {
             if let Some((tid, _)) = sel {
@@ -655,6 +678,7 @@ fn thread_mode_key(
                     .map(|c| c.id.clone());
                 let view = app.files.cache.get_mut(path)?;
                 view.collapse_override.insert(tid.clone(), true);
+                view.snap = true;
                 if let Some(root) = root {
                     view.thread_sel = Some((tid, root));
                 }
@@ -699,6 +723,18 @@ fn thread_mode_key(
                 }));
             }
         }
+        KeyCode::Char('d') => {
+            if let Some((tid, cid)) = sel {
+                let comment = app
+                    .data
+                    .thread(&tid)
+                    .and_then(|t| t.comments.iter().find(|c| c.id == cid))
+                    .cloned();
+                if let Some(c) = comment {
+                    app.request_delete(&c);
+                }
+            }
+        }
         KeyCode::Char('e') => {
             if let Some((tid, cid)) = sel {
                 let comment = app
@@ -727,7 +763,7 @@ fn thread_mode_key(
     None
 }
 
-pub fn key_hints(app: &App) -> Vec<(String, String)> {
+pub fn key_hints<B: Backend>(app: &App<B>) -> Vec<(String, String)> {
     if app.files.pane == Pane::Tree {
         return vec![
             ("↑↓".into(), "file".into()),
@@ -749,6 +785,7 @@ pub fn key_hints(app: &App) -> Vec<(String, String)> {
             ("←→".into(), "collapse".into()),
             ("Enter".into(), "reply".into()),
             ("e".into(), "edit".into()),
+            ("d".into(), "delete".into()),
             ("r".into(), "resolve".into()),
             ("Esc".into(), "deselect".into()),
         ],
@@ -768,11 +805,41 @@ pub fn key_hints(app: &App) -> Vec<(String, String)> {
     }
 }
 
+/// Route a mouse-wheel event to the pane under the pointer: the tree moves
+/// its selection; the content pane free-scrolls.
+pub fn handle_scroll<B: Backend>(app: &mut App<B>, col: u16, row: u16, down: bool) {
+    let pos = Position::new(col, row);
+    if app.files.side_rect.contains(pos) {
+        let len = tree_rows(app).len();
+        if len == 0 {
+            return;
+        }
+        app.files.tree_sel = if down {
+            (app.files.tree_sel + 3).min(len - 1)
+        } else {
+            app.files.tree_sel.saturating_sub(3)
+        };
+        let rows = tree_rows(app);
+        if let Some(TreeRow::File { index, .. }) = rows.get(app.files.tree_sel) {
+            app.files.current = Some(app.data.files[*index].path.clone());
+        }
+    } else if app.files.content_rect.contains(pos)
+        && let Some(path) = app.files.current.clone()
+        && let Some(view) = app.files.cache.get_mut(&path)
+    {
+        view.scroll = if down {
+            view.scroll.saturating_add(3)
+        } else {
+            view.scroll.saturating_sub(3)
+        };
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
-pub fn render(app: &mut App, f: &mut Frame, area: Rect) {
+pub fn render<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     // Make sure the shown file is loaded (first render after startup).
     if app.files.current.is_none() {
         let rows = tree_rows(app);
@@ -793,12 +860,14 @@ pub fn render(app: &mut App, f: &mut Frame, area: Rect) {
     let sidebar_w = (area.width / 4).clamp(24, 44).min(area.width);
     let [side_area, content_area] =
         Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(10)]).areas(area);
+    app.files.side_rect = side_area;
+    app.files.content_rect = content_area;
 
     render_tree(app, f, side_area);
     render_content(app, f, content_area);
 }
 
-fn render_tree(app: &mut App, f: &mut Frame, area: Rect) {
+fn render_tree<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     let active = app.files.pane == Pane::Tree;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -976,8 +1045,8 @@ fn gap_line(hidden: usize, width: usize) -> Line<'static> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn thread_blocks(
-    app: &App,
+fn thread_blocks<B: Backend>(
+    app: &App<B>,
     view: &FileView,
     threads: &[usize],
     row_idx: usize,
@@ -1042,7 +1111,7 @@ fn thread_blocks(
     out
 }
 
-fn render_content(app: &mut App, f: &mut Frame, area: Rect) {
+fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     let split_mode = app.files.split;
     let pane = app.files.pane;
     let title = if split_mode {
@@ -1134,6 +1203,7 @@ fn render_content(app: &mut App, f: &mut Frame, area: Rect) {
     let cursor = view.cursor;
     let thread_sel = view.thread_sel.clone();
     let in_threads = view.in_threads;
+    let snap = view.snap;
     let mut scroll = view.scroll;
     let mut y = 0;
     for (b, h) in blocks.iter().zip(&heights) {
@@ -1147,7 +1217,9 @@ fn render_content(app: &mut App, f: &mut Frame, area: Rect) {
             b.row == Some(cursor) && b.comment.is_none()
         };
         if is_target {
-            ensure_visible(&mut scroll, y, *h, viewport);
+            if snap {
+                ensure_visible(&mut scroll, y, *h, viewport);
+            }
             break;
         }
         y += h;
@@ -1155,6 +1227,7 @@ fn render_content(app: &mut App, f: &mut Frame, area: Rect) {
     scroll = scroll.min(total.saturating_sub(viewport));
     if let Some(view) = app.files.cache.get_mut(&path) {
         view.scroll = scroll;
+        view.snap = false;
     }
 
     let mut lines = vec![head_line];
@@ -1176,8 +1249,8 @@ fn render_content(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn build_inline_blocks(
-    app: &App,
+fn build_inline_blocks<B: Backend>(
+    app: &App<B>,
     view: &FileView,
     display: &[DisplayRow],
     anchor_map: &HashMap<usize, Vec<usize>>,
@@ -1262,8 +1335,8 @@ fn build_inline_blocks(
     out
 }
 
-fn build_split_blocks(
-    app: &App,
+fn build_split_blocks<B: Backend>(
+    app: &App<B>,
     view: &FileView,
     display: &[DisplayRow],
     anchor_map: &HashMap<usize, Vec<usize>>,

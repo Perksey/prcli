@@ -47,7 +47,7 @@ fn run() -> Result<()> {
         let _guard = rt.enter();
         backend::github::GitHubBackend::new(&token, &owner, &repo, cli.number)?
     };
-    ui::run(rt, Box::new(backend))
+    ui::run(rt, backend)
 }
 
 fn parse_slug(slug: &str) -> Result<(String, String)> {

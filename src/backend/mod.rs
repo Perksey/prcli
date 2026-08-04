@@ -4,7 +4,6 @@
 pub mod github;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 /// Relationship of a comment author to the repository/PR.
@@ -58,6 +57,7 @@ pub struct Comment {
     pub created_at: DateTime<Utc>,
     pub body: String,
     pub can_edit: bool,
+    pub can_delete: bool,
     /// True for review comments belonging to the viewer's pending review.
     pub pending: bool,
 }
@@ -214,7 +214,9 @@ impl PrData {
 }
 
 /// All operations the UI performs, abstracted away from any concrete forge.
-#[async_trait]
+/// The app is generic over this trait (static dispatch), so plain async fns
+/// work without boxing.
+#[allow(async_fn_in_trait)]
 pub trait Backend {
     /// Human-readable "org/repo" for the title bar.
     fn repo_slug(&self) -> String;
@@ -250,6 +252,10 @@ pub trait Backend {
 
     /// Edit an existing comment (of any kind, including the PR description).
     async fn edit_comment(&mut self, kind: CommentKind, id: &str, body: &str) -> Result<()>;
+
+    /// Delete a comment. Only plain conversation comments and review comments
+    /// can be deleted.
+    async fn delete_comment(&mut self, kind: CommentKind, id: &str) -> Result<()>;
 
     /// Resolve or unresolve a review thread.
     async fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()>;

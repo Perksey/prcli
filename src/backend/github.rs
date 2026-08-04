@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow, bail};
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use octocrab::Octocrab;
 use octocrab::models::CommentId;
@@ -184,6 +183,8 @@ struct CommentNode {
     created_at: DateTime<Utc>,
     viewer_can_update: bool,
     #[serde(default)]
+    viewer_can_delete: bool,
+    #[serde(default)]
     state: Option<String>,
     #[serde(default)]
     pull_request_review: Option<IdObj>,
@@ -199,6 +200,8 @@ impl CommentNode {
             created_at: self.created_at,
             body: self.body.clone(),
             can_edit: self.viewer_can_update,
+            can_delete: self.viewer_can_delete
+                && matches!(kind, CommentKind::Issue | CommentKind::ReviewComment),
             pending: self.state.as_deref() == Some("PENDING"),
         }
     }
@@ -445,7 +448,7 @@ const TIMELINE_TYPES: &str = "PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, ISSUE_CO
 
 const TIMELINE_NODES: &str = r#"
   __typename
-  ... on IssueComment { id fullDatabaseId author{login} authorAssociation body createdAt viewerCanUpdate }
+  ... on IssueComment { id fullDatabaseId author{login} authorAssociation body createdAt viewerCanUpdate viewerCanDelete }
   ... on PullRequestReview { id author{login} authorAssociation body createdAt viewerCanUpdate state }
   ... on PullRequestCommit { commit { abbreviatedOid messageHeadline committedDate author { name user { login } } } }
   ... on LabeledEvent { actor{login} label{name} createdAt }
@@ -469,7 +472,7 @@ const TIMELINE_NODES: &str = r#"
 "#;
 
 const COMMENT_NODES: &str = "id fullDatabaseId author{login} authorAssociation body createdAt \
-    viewerCanUpdate state pullRequestReview{id}";
+    viewerCanUpdate viewerCanDelete state pullRequestReview{id}";
 
 fn thread_nodes() -> String {
     format!(
@@ -588,6 +591,7 @@ fn timeline_entry(node: TimelineNode) -> Option<TimelineEntry> {
                 created_at: r.created_at,
                 body: r.body,
                 can_edit: r.viewer_can_update,
+                can_delete: false,
                 pending: r.state == "PENDING",
             },
             thread_ids: Vec::new(),
@@ -751,7 +755,6 @@ fn timeline_entry(node: TimelineNode) -> Option<TimelineEntry> {
     }
 }
 
-#[async_trait]
 impl Backend for GitHubBackend {
     fn repo_slug(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
@@ -930,6 +933,7 @@ impl Backend for GitHubBackend {
                         created_at: Utc::now(),
                         body: String::new(),
                         can_edit: true,
+                        can_delete: false,
                         pending: true,
                     },
                     thread_ids,
@@ -1017,6 +1021,7 @@ impl Backend for GitHubBackend {
                 created_at: core.created_at,
                 body: core.body,
                 can_edit: core.viewer_can_update,
+                can_delete: false,
                 pending: false,
             },
             timeline,
@@ -1161,6 +1166,23 @@ impl Backend for GitHubBackend {
             ),
         };
         self.gql(query, vars).await?;
+        Ok(())
+    }
+
+    async fn delete_comment(&mut self, kind: CommentKind, id: &str) -> Result<()> {
+        let query = match kind {
+            CommentKind::Issue => {
+                "mutation($id:ID!) { deleteIssueComment(input:{id:$id}) { clientMutationId } }"
+            }
+            CommentKind::ReviewComment => {
+                "mutation($id:ID!) { \
+                   deletePullRequestReviewComment(input:{id:$id}) { clientMutationId } }"
+            }
+            CommentKind::PrBody | CommentKind::ReviewBody => {
+                bail!("this comment cannot be deleted")
+            }
+        };
+        self.gql(query, json!({ "id": id })).await?;
         Ok(())
     }
 

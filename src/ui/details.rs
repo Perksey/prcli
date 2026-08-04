@@ -9,7 +9,9 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::backend::{Comment, CommentKind, PrData, ReviewState, ReviewThread, TimelineEntry};
+use crate::backend::{
+    Backend, Comment, CommentKind, PrData, ReviewState, ReviewThread, TimelineEntry,
+};
 
 use super::{
     Action, ApiOp, App, ComposeIntent, GHOST, PENDING, SELECTED, bar_color, collapsed_thread_line,
@@ -31,6 +33,9 @@ pub struct DetailsState {
     pub collapse_override: HashMap<String, bool>,
     pub scroll: usize,
     pub scroll_to_bottom: bool,
+    /// Set on keyboard navigation: the next render scrolls the selection
+    /// into view. Mouse-wheel scrolling leaves it unset.
+    pub snap: bool,
     pub viewport: usize,
 }
 
@@ -42,6 +47,7 @@ impl DetailsState {
             collapse_override: HashMap::new(),
             scroll: 0,
             scroll_to_bottom: false,
+            snap: false,
             viewport: 1,
         }
     }
@@ -75,7 +81,7 @@ fn leftover_threads(data: &PrData) -> Vec<String> {
 }
 
 /// The navigable items, in display order, honoring collapsed threads.
-pub fn item_order(app: &App) -> Vec<ItemId> {
+pub fn item_order<B: Backend>(app: &App<B>) -> Vec<ItemId> {
     let data = &app.data;
     let mut out = vec![ItemId::Description];
     let push_thread = |out: &mut Vec<ItemId>, tid: &str| {
@@ -114,7 +120,7 @@ pub fn item_order(app: &App) -> Vec<ItemId> {
     out
 }
 
-pub fn reconcile(app: &mut App) {
+pub fn reconcile<B: Backend>(app: &mut App<B>) {
     let order = item_order(app);
     if let Some(sel) = &app.details.selected
         && !order.contains(sel)
@@ -149,7 +155,7 @@ fn comment_for<'a>(data: &'a PrData, id: &ItemId) -> Option<&'a Comment> {
 // Key handling
 // ---------------------------------------------------------------------------
 
-pub fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Down | KeyCode::Up => {
             let order = item_order(app);
@@ -157,6 +163,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
                 return None;
             }
             app.details.ghost = None;
+            app.details.snap = true;
             let next = match &app.details.selected {
                 None => 0,
                 Some(sel) => {
@@ -262,6 +269,15 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             }
             None
         }
+        KeyCode::Char('d') => {
+            if let Some(sel) = app.details.selected.clone()
+                && let Some(c) = comment_for(&app.data, &sel)
+            {
+                let c = c.clone();
+                app.request_delete(&c);
+            }
+            None
+        }
         KeyCode::PageDown => {
             app.details.scroll = app.details.scroll.saturating_add(app.details.viewport / 2);
             None
@@ -274,7 +290,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     }
 }
 
-pub fn key_hints(app: &App) -> Vec<(String, String)> {
+pub fn key_hints<B: Backend>(app: &App<B>) -> Vec<(String, String)> {
     let mut keys: Vec<(String, String)> = vec![("↑↓".into(), "navigate".into())];
     match &app.details.selected {
         Some(ItemId::ThreadComment { thread, .. }) => {
@@ -282,6 +298,7 @@ pub fn key_hints(app: &App) -> Vec<(String, String)> {
             keys.push(("←→".into(), "collapse/expand".into()));
             keys.push(("Enter".into(), "reply".into()));
             keys.push(("e".into(), "edit".into()));
+            keys.push(("d".into(), "delete".into()));
             keys.push((
                 "r".into(),
                 if resolved { "unresolve" } else { "resolve" }.into(),
@@ -291,6 +308,7 @@ pub fn key_hints(app: &App) -> Vec<(String, String)> {
         Some(_) => {
             keys.push(("Enter".into(), "comment on PR".into()));
             keys.push(("e".into(), "edit".into()));
+            keys.push(("d".into(), "delete".into()));
             keys.push(("Esc".into(), "deselect".into()));
         }
         None => {
@@ -326,7 +344,7 @@ fn indent(mut lines: Vec<Line<'static>>, pad: &'static str) -> Vec<Line<'static>
     lines
 }
 
-fn build_blocks(app: &App, width: usize) -> Vec<BlockSpec> {
+fn build_blocks<B: Backend>(app: &App<B>, width: usize) -> Vec<BlockSpec> {
     let data = &app.data;
     let sel = &app.details.selected;
     let ghost = &app.details.ghost;
@@ -483,7 +501,7 @@ fn build_blocks(app: &App, width: usize) -> Vec<BlockSpec> {
     blocks
 }
 
-pub fn render(app: &mut App, f: &mut Frame, area: Rect) {
+pub fn render<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     let width = area.width.saturating_sub(1) as usize;
     let blocks = build_blocks(app, width.max(20));
     let heights: Vec<usize> = blocks.iter().map(|b| b.lines.len()).collect();
@@ -496,7 +514,9 @@ pub fn render(app: &mut App, f: &mut Frame, area: Rect) {
         app.details.scroll = max_scroll;
         app.details.scroll_to_bottom = false;
     }
-    if let Some(sel) = &app.details.selected {
+    if app.details.snap
+        && let Some(sel) = &app.details.selected
+    {
         let mut y = 0;
         for (b, h) in blocks.iter().zip(&heights) {
             if b.item.as_ref() == Some(sel) {
@@ -506,6 +526,7 @@ pub fn render(app: &mut App, f: &mut Frame, area: Rect) {
             y += h;
         }
     }
+    app.details.snap = false;
     app.details.scroll = app.details.scroll.min(max_scroll);
 
     let all: Vec<Line> = blocks.into_iter().flat_map(|b| b.lines).collect();
