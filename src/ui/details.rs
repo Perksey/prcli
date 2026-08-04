@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -37,6 +37,8 @@ pub struct DetailsState {
     /// into view. Mouse-wheel scrolling leaves it unset.
     pub snap: bool,
     pub viewport: usize,
+    /// Last-rendered area, used to map mouse clicks to items.
+    pub area: Rect,
 }
 
 impl DetailsState {
@@ -49,6 +51,7 @@ impl DetailsState {
             scroll_to_bottom: false,
             snap: false,
             viewport: 1,
+            area: Rect::default(),
         }
     }
 
@@ -319,6 +322,29 @@ pub fn key_hints<B: Backend>(app: &App<B>) -> Vec<(String, String)> {
     keys
 }
 
+/// Select the comment under a mouse click, if any.
+pub fn handle_click<B: Backend>(app: &mut App<B>, col: u16, row: u16) {
+    let area = app.details.area;
+    if !area.contains(Position::new(col, row)) {
+        return;
+    }
+    let width = (area.width.saturating_sub(1) as usize).max(20);
+    let blocks = build_blocks(app, width);
+    let target = app.details.scroll + (row - area.y) as usize;
+    let mut y = 0;
+    for b in blocks {
+        let h = b.lines.len();
+        if target < y + h {
+            if let Some(item) = b.item {
+                app.details.ghost = None;
+                app.details.selected = Some(item);
+            }
+            return;
+        }
+        y += h;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -502,6 +528,7 @@ fn build_blocks<B: Backend>(app: &App<B>, width: usize) -> Vec<BlockSpec> {
 }
 
 pub fn render<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
+    app.details.area = area;
     let width = area.width.saturating_sub(1) as usize;
     let blocks = build_blocks(app, width.max(20));
     let heights: Vec<usize> = blocks.iter().map(|b| b.lines.len()).collect();

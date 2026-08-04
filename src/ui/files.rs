@@ -835,6 +835,106 @@ pub fn handle_scroll<B: Backend>(app: &mut App<B>, col: u16, row: u16, down: boo
     }
 }
 
+/// Map a mouse click to what it landed on: a tree row selects that file, a
+/// diff line moves the cursor there (focusing the clicked pane), and an
+/// inline thread comment jumps straight into thread navigation on it.
+pub fn handle_click<B: Backend>(app: &mut App<B>, col: u16, row: u16) {
+    let pos = Position::new(col, row);
+    let side = app.files.side_rect;
+    if side.contains(pos) {
+        let inner_y = side.y + 1;
+        let inner_h = side.height.saturating_sub(2);
+        if row < inner_y || row >= inner_y + inner_h {
+            return;
+        }
+        let idx = app.files.tree_scroll + (row - inner_y) as usize;
+        let rows = tree_rows(app);
+        if idx < rows.len() {
+            app.files.pane = Pane::Tree;
+            app.files.tree_sel = idx;
+            if let Some(TreeRow::File { index, .. }) = rows.get(idx) {
+                app.files.current = Some(app.data.files[*index].path.clone());
+            }
+        }
+        return;
+    }
+    let content = app.files.content_rect;
+    if !content.contains(pos) {
+        return;
+    }
+    let inner = Rect::new(
+        content.x + 1,
+        content.y + 1,
+        content.width.saturating_sub(2),
+        content.height.saturating_sub(2),
+    );
+    // Row `inner.y` is the file header line; content starts below it.
+    if !inner.contains(pos) || row == inner.y {
+        return;
+    }
+    let Some(path) = app.files.current.clone() else {
+        return;
+    };
+    ensure_loaded(app, &path);
+    let hit = {
+        let Some(view) = app.files.cache.get(&path) else {
+            return;
+        };
+        if view.message.is_some() {
+            return;
+        }
+        let width = inner.width as usize;
+        let anchor_map = anchors(&app.data, &path, &view.diff);
+        let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
+        let blocks = if app.files.split {
+            build_split_blocks(app, view, &display, &anchor_map, width)
+        } else {
+            build_inline_blocks(app, view, &display, &anchor_map, width)
+        };
+        let target = view.scroll + (row - inner.y - 1) as usize;
+        let mut y = 0;
+        let mut hit = None;
+        for b in &blocks {
+            let h = b.lines.len();
+            if target < y + h {
+                hit = Some((b.row, b.comment.clone()));
+                break;
+            }
+            y += h;
+        }
+        hit
+    };
+    let Some((brow, bcomment)) = hit else {
+        return;
+    };
+    app.files.pane = if app.files.split {
+        let half = (inner.width as usize).saturating_sub(1) / 2;
+        if (col as usize) < inner.x as usize + half {
+            Pane::Left
+        } else {
+            Pane::Right
+        }
+    } else {
+        Pane::Content
+    };
+    let Some(view) = app.files.cache.get_mut(&path) else {
+        return;
+    };
+    if let Some(r) = brow {
+        view.cursor = r;
+    }
+    match bcomment {
+        Some(sel) => {
+            view.in_threads = true;
+            view.thread_sel = Some(sel);
+        }
+        None => {
+            view.in_threads = false;
+            view.thread_sel = None;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------

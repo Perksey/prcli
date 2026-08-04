@@ -8,7 +8,7 @@ pub mod files;
 use anyhow::Result;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, MouseEvent, MouseEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::{execute, terminal::supports_keyboard_enhancement};
@@ -287,21 +287,26 @@ impl<B: Backend> App<B> {
         if self.overlay.is_some() || self.busy.is_some() {
             return;
         }
-        let down = match me.kind {
-            MouseEventKind::ScrollDown => true,
-            MouseEventKind::ScrollUp => false,
-            _ => return,
-        };
-        match self.view {
-            View::Details => {
-                // Free scrolling; render clamps to the content height.
-                self.details.scroll = if down {
-                    self.details.scroll.saturating_add(3)
-                } else {
-                    self.details.scroll.saturating_sub(3)
-                };
+        match me.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let down = me.kind == MouseEventKind::ScrollDown;
+                match self.view {
+                    View::Details => {
+                        // Free scrolling; render clamps to the content height.
+                        self.details.scroll = if down {
+                            self.details.scroll.saturating_add(3)
+                        } else {
+                            self.details.scroll.saturating_sub(3)
+                        };
+                    }
+                    View::Files => files::handle_scroll(self, me.column, me.row, down),
+                }
             }
-            View::Files => files::handle_scroll(self, me.column, me.row, down),
+            MouseEventKind::Down(MouseButton::Left) => match self.view {
+                View::Details => details::handle_click(self, me.column, me.row),
+                View::Files => files::handle_click(self, me.column, me.row),
+            },
+            _ => {}
         }
     }
 
