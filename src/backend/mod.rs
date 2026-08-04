@@ -228,9 +228,15 @@ pub trait Backend {
     /// Post a plain comment on the PR conversation.
     async fn post_pr_comment(&mut self, body: &str) -> Result<()>;
 
-    /// Reply to an existing review thread. Joins the viewer's pending review
-    /// if one exists, otherwise posts immediately (mirrors github.com).
-    async fn reply_to_thread(&mut self, thread: &ReviewThread, body: &str) -> Result<()>;
+    /// Reply to an existing review thread. With `pending`, the reply joins
+    /// the viewer's pending review (creating one if necessary); otherwise it
+    /// is posted immediately.
+    async fn reply_to_thread(
+        &mut self,
+        thread: &ReviewThread,
+        body: &str,
+        pending: bool,
+    ) -> Result<()>;
 
     /// Start a new review thread as part of the viewer's pending review,
     /// creating the pending review if necessary.

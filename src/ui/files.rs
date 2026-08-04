@@ -9,6 +9,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_width::UnicodeWidthChar;
 
 use crate::backend::{DiffSide, FileContent, FileSide, PrData, ReviewThread};
 use crate::diff::{DiffRow, DisplayRow, FileDiff, RowKind, display_rows, split_rows};
@@ -22,6 +23,7 @@ use super::{
 
 const CONTEXT: usize = 3;
 const THREAD_INDENT: &str = "      ";
+const HSCROLL_STEP: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -40,6 +42,10 @@ pub struct FileView {
     pub expanded: HashSet<usize>,
     pub cursor: usize,
     pub scroll: usize,
+    /// Horizontal scroll of the code panes, in display columns.
+    pub hscroll: usize,
+    /// Widest code line, used to bound horizontal scrolling.
+    pub max_line_width: usize,
     /// Review-thread navigation sub-mode on the cursor line.
     pub in_threads: bool,
     pub thread_sel: Option<(String, String)>,
@@ -194,6 +200,13 @@ fn ensure_loaded(app: &mut App, path: &str) {
             let diff = FileDiff::compute(&old_text, &new_text);
             let hl_old = app.highlighter.highlight_file(path, &diff.old_lines);
             let hl_new = app.highlighter.highlight_file(path, &diff.new_lines);
+            let max_line_width = diff
+                .old_lines
+                .iter()
+                .chain(&diff.new_lines)
+                .map(|l| display_width(l))
+                .max()
+                .unwrap_or(0);
             FileView {
                 diff,
                 hl_old,
@@ -202,6 +215,8 @@ fn ensure_loaded(app: &mut App, path: &str) {
                 expanded: HashSet::new(),
                 cursor: 0,
                 scroll: 0,
+                hscroll: 0,
+                max_line_width,
                 in_threads: false,
                 thread_sel: None,
                 collapse_override: HashMap::new(),
@@ -220,6 +235,8 @@ fn error_view(message: String) -> FileView {
         expanded: HashSet::new(),
         cursor: 0,
         scroll: 0,
+        hscroll: 0,
+        max_line_width: 0,
         in_threads: false,
         thread_sel: None,
         collapse_override: HashMap::new(),
@@ -505,7 +522,8 @@ fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             }
         }
         KeyCode::Right => {
-            // Expand a fold under the cursor.
+            // Expand a fold under the cursor; on any other row, scroll the
+            // code columns.
             let split_mode = app.files.split;
             let view = app.files.cache.get_mut(&path)?;
             let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
@@ -521,7 +539,14 @@ fn content_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             };
             if let Some(g) = gap {
                 view.expanded.insert(g);
+            } else {
+                view.hscroll = (view.hscroll + HSCROLL_STEP)
+                    .min(view.max_line_width.saturating_sub(HSCROLL_STEP));
             }
+        }
+        KeyCode::Left => {
+            let view = app.files.cache.get_mut(&path)?;
+            view.hscroll = view.hscroll.saturating_sub(HSCROLL_STEP);
         }
         KeyCode::Enter => {
             let (threads, gap) = {
@@ -734,7 +759,7 @@ pub fn key_hints(app: &App) -> Vec<(String, String)> {
         ],
         _ => vec![
             ("↑↓".into(), "line".into()),
-            ("→".into(), "expand fold".into()),
+            ("←→".into(), "columns / expand fold".into()),
             ("Enter".into(), "comment".into()),
             ("Tab".into(), "pane".into()),
             ("v".into(), "split/inline".into()),
@@ -855,6 +880,37 @@ fn render_tree(app: &mut App, f: &mut Frame, area: Rect) {
         lines.push(line);
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Drop the first `n` display columns from a styled span list (horizontal
+/// scroll). A wide character straddling the boundary is dropped whole.
+fn skip_cols(spans: &[(Style, String)], n: usize) -> Vec<(Style, String)> {
+    if n == 0 {
+        return spans.to_vec();
+    }
+    let mut to_skip = n;
+    let mut out = Vec::new();
+    for (style, text) in spans {
+        if to_skip == 0 {
+            out.push((*style, text.clone()));
+            continue;
+        }
+        let w = display_width(text);
+        if w <= to_skip {
+            to_skip -= w;
+            continue;
+        }
+        let mut acc = String::new();
+        for ch in text.chars() {
+            if to_skip > 0 {
+                to_skip = to_skip.saturating_sub(UnicodeWidthChar::width(ch).unwrap_or(0));
+                continue;
+            }
+            acc.push(ch);
+        }
+        out.push((*style, acc));
+    }
+    out
 }
 
 /// Pad-or-clip a span list to exactly `width` columns, with a base style
@@ -1188,7 +1244,7 @@ fn build_inline_blocks(
                 ];
                 let used: usize = 2 * gutter + 3;
                 spans.extend(fit_spans(
-                    &styled_row(view, row),
+                    &skip_cols(&styled_row(view, row), view.hscroll),
                     width.saturating_sub(used),
                     base,
                 ));
@@ -1282,7 +1338,7 @@ fn build_split_blocks(
                     ];
                     let used = gutter + 3;
                     s.extend(fit_spans(
-                        &styled_row(view, row),
+                        &skip_cols(&styled_row(view, row), view.hscroll),
                         half.saturating_sub(used),
                         base,
                     ));
@@ -1324,4 +1380,66 @@ fn build_split_blocks(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans(parts: &[&str]) -> Vec<(Style, String)> {
+        parts
+            .iter()
+            .map(|p| (Style::new(), p.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn skip_cols_across_spans() {
+        let s = spans(&["abc", "def"]);
+        let out = skip_cols(&s, 0);
+        assert_eq!(out.len(), 2);
+        let out = skip_cols(&s, 2);
+        assert_eq!(out[0].1, "c");
+        assert_eq!(out[1].1, "def");
+        let out = skip_cols(&s, 4);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, "ef");
+        let out = skip_cols(&s, 6);
+        assert!(out.is_empty());
+        let out = skip_cols(&s, 99);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn skip_cols_wide_char_straddle() {
+        // '世' is 2 columns; skipping 1 drops it whole.
+        let s = spans(&["世x"]);
+        let out = skip_cols(&s, 1);
+        assert_eq!(out[0].1, "x");
+    }
+
+    #[test]
+    fn tree_dirs_before_files() {
+        let paths = ["b.rs", "a/x.rs", "a/b/y.rs"];
+        let rows = build_tree(&paths, &HashSet::new());
+        assert_eq!(
+            rows,
+            vec![
+                TreeRow::Dir {
+                    path: "a".into(),
+                    depth: 0
+                },
+                TreeRow::Dir {
+                    path: "a/b".into(),
+                    depth: 1
+                },
+                TreeRow::File { index: 2, depth: 2 },
+                TreeRow::File { index: 1, depth: 1 },
+                TreeRow::File { index: 0, depth: 0 },
+            ]
+        );
+        let collapsed: HashSet<String> = ["a".to_string()].into();
+        let rows = build_tree(&paths, &collapsed);
+        assert_eq!(rows.len(), 2); // a/ (collapsed) and b.rs
+    }
 }

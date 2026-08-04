@@ -33,6 +33,10 @@ pub struct GitHubBackend {
     pending_review_id: Option<String>,
     /// path -> (old path if renamed/copied, status)
     file_meta: HashMap<String, (Option<String>, FileStatus)>,
+    /// Changed-file skeleton (viewed state excluded) cached per head commit,
+    /// so post-mutation refreshes skip the REST file list and merge-base
+    /// lookup entirely.
+    cached_files: Vec<FileChange>,
 }
 
 impl GitHubBackend {
@@ -51,6 +55,7 @@ impl GitHubBackend {
             merge_base_sha: String::new(),
             pending_review_id: None,
             file_meta: HashMap::new(),
+            cached_files: Vec::new(),
         })
     }
 
@@ -770,6 +775,9 @@ impl Backend for GitHubBackend {
         }
         let core: PrCore = serde_json::from_value(pr.clone())?;
         self.pr_id = core.id.clone();
+        // File metadata and the merge base only change with the head commit;
+        // skipping their (REST) fetches makes post-mutation refreshes cheap.
+        let head_changed = self.head_sha != core.head_ref_oid || self.cached_files.is_empty();
         self.head_sha = core.head_ref_oid.clone();
 
         // Viewer's pending review, if any.
@@ -929,52 +937,62 @@ impl Backend for GitHubBackend {
             }
         }
 
-        // Changed files via REST (carries rename metadata), merged with the
-        // GraphQL per-viewer viewed state.
-        let first_page: octocrab::Page<DiffEntry> = self
-            .crab
-            .get(
-                format!(
-                    "/repos/{}/{}/pulls/{}/files",
-                    self.owner, self.repo, self.number
-                ),
-                Some(&[("per_page", "100")]),
-            )
-            .await
-            .map_err(api_err)?;
-        let rest_files: Vec<DiffEntry> = self.crab.all_pages(first_page).await.map_err(api_err)?;
-        self.file_meta = rest_files
-            .iter()
-            .map(|d| {
-                (
-                    d.filename.clone(),
-                    (d.previous_filename.clone(), map_status(&d.status)),
+        if head_changed {
+            // Changed files via REST (carries rename metadata).
+            let first_page: octocrab::Page<DiffEntry> = self
+                .crab
+                .get(
+                    format!(
+                        "/repos/{}/{}/pulls/{}/files",
+                        self.owner, self.repo, self.number
+                    ),
+                    Some(&[("per_page", "100")]),
                 )
-            })
-            .collect();
-        let files: Vec<FileChange> = rest_files
-            .iter()
-            .map(|d| FileChange {
-                path: d.filename.clone(),
-                old_path: d.previous_filename.clone(),
-                status: map_status(&d.status),
-                additions: d.additions,
-                deletions: d.deletions,
-                viewed: *viewed.get(&d.filename).unwrap_or(&false),
-            })
-            .collect();
+                .await
+                .map_err(api_err)?;
+            let rest_files: Vec<DiffEntry> =
+                self.crab.all_pages(first_page).await.map_err(api_err)?;
+            self.file_meta = rest_files
+                .iter()
+                .map(|d| {
+                    (
+                        d.filename.clone(),
+                        (d.previous_filename.clone(), map_status(&d.status)),
+                    )
+                })
+                .collect();
+            self.cached_files = rest_files
+                .iter()
+                .map(|d| FileChange {
+                    path: d.filename.clone(),
+                    old_path: d.previous_filename.clone(),
+                    status: map_status(&d.status),
+                    additions: d.additions,
+                    deletions: d.deletions,
+                    viewed: false,
+                })
+                .collect();
 
-        // The PR diff on GitHub is merge-base...head; find the merge base so
-        // locally computed diffs match what github.com shows.
-        let cmp = self
-            .crab
-            .commits(&self.owner, &self.repo)
-            .compare(core.base_ref_oid.clone(), core.head_ref_oid.clone())
-            .per_page(1u8)
-            .send()
-            .await
-            .map_err(api_err)?;
-        self.merge_base_sha = cmp.merge_base_commit.sha.clone();
+            // The PR diff on GitHub is merge-base...head; find the merge base
+            // so locally computed diffs match what github.com shows.
+            let cmp = self
+                .crab
+                .commits(&self.owner, &self.repo)
+                .compare(core.base_ref_oid.clone(), core.head_ref_oid.clone())
+                .per_page(1u8)
+                .send()
+                .await
+                .map_err(api_err)?;
+            self.merge_base_sha = cmp.merge_base_commit.sha.clone();
+        }
+        let files: Vec<FileChange> = self
+            .cached_files
+            .iter()
+            .map(|f| FileChange {
+                viewed: *viewed.get(&f.path).unwrap_or(&false),
+                ..f.clone()
+            })
+            .collect();
 
         let state = if core.state == "MERGED" {
             "merged"
@@ -1065,10 +1083,14 @@ impl Backend for GitHubBackend {
         Ok(())
     }
 
-    async fn reply_to_thread(&mut self, thread: &ReviewThread, body: &str) -> Result<()> {
-        if let Some(rid) = self.pending_review_id.clone() {
-            // A pending review exists: the reply becomes part of it, exactly
-            // as github.com does.
+    async fn reply_to_thread(
+        &mut self,
+        thread: &ReviewThread,
+        body: &str,
+        pending: bool,
+    ) -> Result<()> {
+        if pending {
+            let rid = self.ensure_pending_review().await?;
             self.gql(
                 "mutation($rid:ID!, $tid:ID!, $body:String!) { \
                    addPullRequestReviewThreadReply(input:{ \

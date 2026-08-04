@@ -81,6 +81,11 @@ pub enum Overlay {
     ConfirmDiscard {
         resume: ComposeState,
     },
+    /// Choose whether a composed reply posts immediately (the default) or
+    /// joins the viewer's pending review.
+    ReplyChoice {
+        resume: ComposeState,
+    },
     Notify {
         msg: String,
         resume: Option<ComposeState>,
@@ -95,6 +100,7 @@ pub enum ApiOp {
     Reply {
         thread_id: String,
         body: String,
+        pending: bool,
     },
     NewThread {
         path: String,
@@ -301,6 +307,32 @@ impl App {
                     None
                 }
             },
+            Overlay::ReplyChoice { resume } => {
+                let thread_id = match &resume.intent {
+                    ComposeIntent::Reply { thread_id } => thread_id.clone(),
+                    _ => String::new(),
+                };
+                let body = resume.composer.text();
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('p')
+                        if !thread_id.is_empty() =>
+                    {
+                        let pending = key.code == KeyCode::Char('p');
+                        // Restore the composer so a failure resumes into it.
+                        self.overlay = Some(Overlay::Compose(resume));
+                        Some(Action::Api(ApiOp::Reply {
+                            thread_id,
+                            body,
+                            pending,
+                        }))
+                    }
+                    _ => {
+                        // Esc (or anything else): back to the composer.
+                        self.overlay = Some(Overlay::Compose(resume));
+                        None
+                    }
+                }
+            }
             Overlay::Compose(mut cs) => {
                 let newline = key.code == KeyCode::Enter
                     && (key.modifiers.contains(KeyModifiers::SHIFT)
@@ -381,12 +413,30 @@ impl App {
             }
             return None;
         }
-        let op = match &cs.intent {
-            ComposeIntent::PrComment => ApiOp::PostPrComment { body },
-            ComposeIntent::Reply { thread_id } => ApiOp::Reply {
+        // Replies ask where they should go — unless the thread itself is
+        // still a pending draft, where appending to the pending review is
+        // the only coherent destination.
+        if let ComposeIntent::Reply { thread_id } = &cs.intent {
+            let root_pending = self
+                .data
+                .thread(thread_id)
+                .and_then(|t| t.comments.first())
+                .is_some_and(|c| c.pending);
+            if !root_pending {
+                self.overlay = Some(Overlay::ReplyChoice { resume: cs });
+                return None;
+            }
+            let op = ApiOp::Reply {
                 thread_id: thread_id.clone(),
                 body,
-            },
+                pending: true,
+            };
+            self.overlay = Some(Overlay::Compose(cs));
+            return Some(Action::Api(op));
+        }
+        let op = match &cs.intent {
+            ComposeIntent::PrComment => ApiOp::PostPrComment { body },
+            ComposeIntent::Reply { .. } => unreachable!("handled above"),
             ComposeIntent::NewThread { path, line, side } => ApiOp::NewThread {
                 path: path.clone(),
                 line: *line,
@@ -421,10 +471,16 @@ impl App {
 
         let result = match &op {
             ApiOp::PostPrComment { body } => self.rt.block_on(self.backend.post_pr_comment(body)),
-            ApiOp::Reply { thread_id, body } => {
+            ApiOp::Reply {
+                thread_id,
+                body,
+                pending,
+            } => {
                 let thread: Option<ReviewThread> = self.data.thread(thread_id).cloned();
                 match thread {
-                    Some(t) => self.rt.block_on(self.backend.reply_to_thread(&t, body)),
+                    Some(t) => self
+                        .rt
+                        .block_on(self.backend.reply_to_thread(&t, body, *pending)),
                     None => Err(anyhow::anyhow!("thread no longer exists")),
                 }
             }
@@ -611,6 +667,19 @@ impl App {
                 ("y/Enter".into(), "discard".into()),
                 ("n/Esc".into(), "keep writing".into()),
             ],
+            Some(Overlay::ReplyChoice { .. }) => vec![
+                ("Enter/i".into(), "post now".into()),
+                (
+                    "p".into(),
+                    if self.data.has_pending_review {
+                        "add to pending review"
+                    } else {
+                        "start pending review"
+                    }
+                    .into(),
+                ),
+                ("Esc".into(), "back".into()),
+            ],
             Some(Overlay::Notify { .. }) => vec![("any key".into(), "dismiss".into())],
             None => {
                 let mut keys: Vec<(String, String)> = match self.view {
@@ -651,6 +720,25 @@ impl App {
                         "y/Enter: discard    n/Esc: keep writing",
                     ],
                     Color::Red,
+                );
+            }
+            Some(Overlay::ReplyChoice { .. }) => {
+                let pending_line = if self.data.has_pending_review {
+                    "p: add it to your pending review"
+                } else {
+                    "p: start a new pending review with it"
+                };
+                render_dialog(
+                    f,
+                    body,
+                    "Post reply",
+                    &[
+                        "Enter: post the reply immediately",
+                        pending_line,
+                        "",
+                        "Esc: back to editing",
+                    ],
+                    Color::Cyan,
                 );
             }
             Some(Overlay::Notify { msg, .. }) => {
