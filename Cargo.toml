@@ -1,6 +1,7 @@
+# The manifest has no version. The CI pipeline writes the version from the
+# git tag before it publishes the package. A local build uses 0.0.0.
 [package]
 name = "prcli"
-version = "0.1.0"
 edition = "2024"
 description = "An interactive terminal client for the review of GitHub pull requests"
 license = "MPL-2.0"
