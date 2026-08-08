@@ -1,13 +1,20 @@
-//! Minimal multi-line text input. Hand-rolled because the ecosystem's
-//! text-area widgets either pin an old ratatui or impose modal editing.
+// Copyright (c) [2026] Dylan Perks
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! A small multi-line text input.
+//!
+//! The available library widgets attach to an old ratatui version, or they
+//! use modal edit commands. Thus this application has its own widget.
 
 use unicode_width::UnicodeWidthChar;
 
 pub struct Composer {
-    /// Logical lines (no trailing newlines).
+    /// The logical lines. A line does not keep its newline character.
     lines: Vec<String>,
-    /// Cursor position as (line index, char index within line).
+    /// The cursor line index.
     row: usize,
+    /// The cursor character index in the line.
     col: usize,
 }
 
@@ -31,8 +38,7 @@ impl Composer {
         self.lines[row]
             .char_indices()
             .nth(col)
-            .map(|(i, _)| i)
-            .unwrap_or(self.lines[row].len())
+            .map_or(self.lines[row].len(), |(i, _)| i)
     }
 
     fn line_chars(&self, row: usize) -> usize {
@@ -112,7 +118,7 @@ impl Composer {
         }
     }
 
-    pub fn move_home(&mut self) {
+    pub const fn move_home(&mut self) {
         self.col = 0;
     }
 
@@ -120,8 +126,8 @@ impl Composer {
         self.col = self.line_chars(self.row);
     }
 
-    /// Soft-wrap the buffer for display at `width` columns. Returns the
-    /// wrapped rows and the cursor position as (row, column) within them.
+    /// Wrap the text for a display that is `width` columns wide. The result
+    /// holds the wrapped rows and the cursor position as (row, column).
     pub fn wrapped(&self, width: usize) -> (Vec<String>, (usize, usize)) {
         let width = width.max(1);
         let mut rows = Vec::new();
@@ -130,7 +136,8 @@ impl Composer {
             let start_row = rows.len();
             let mut current = String::new();
             let mut current_w = 0;
-            let mut positions = Vec::new(); // (row, col-width) per char index
+            // One (row, column) entry for each character.
+            let mut positions = Vec::new();
             for c in line.chars() {
                 let cw = UnicodeWidthChar::width(c).unwrap_or(0).max(1);
                 if current_w + cw > width {
@@ -160,7 +167,8 @@ impl Composer {
                 } else {
                     (start_row, 0)
                 };
-                // A cursor pushed past the last row needs a row to sit on.
+                // The cursor can move below the last row. Then add an
+                // empty row for it.
                 if cursor.0 == rows.len() {
                     rows.push(String::new());
                 }
@@ -183,7 +191,7 @@ mod tests {
         c.insert_newline();
         c.insert_char('!');
         assert_eq!(c.text(), "hi\n!");
-        assert_eq!(c.text().is_empty(), false);
+        assert!(!c.text().is_empty());
     }
 
     #[test]
@@ -200,7 +208,8 @@ mod tests {
     #[test]
     fn backspace_joins_lines() {
         let mut c = Composer::with_text("ab\ncd");
-        c.move_up(); // clamp col
+        // This vertical move clamps the column.
+        c.move_up();
         c.move_down();
         c.move_home();
         c.backspace();
@@ -239,13 +248,13 @@ mod tests {
     fn wrapping_and_cursor() {
         let c = Composer::with_text("abcdef");
         let (rows, cursor) = c.wrapped(4);
-        assert_eq!(rows, vec!["abcd".to_string(), "ef".to_string()]);
+        assert_eq!(rows, vec!["abcd".to_owned(), "ef".to_owned()]);
         assert_eq!(cursor, (1, 2));
 
         let mut c = Composer::with_text("abcd");
         let (rows, cursor) = c.wrapped(4);
-        // Cursor at end of a full row wraps to a fresh empty row.
-        assert_eq!(rows, vec!["abcd".to_string(), String::new()]);
+        // The cursor is at the end of a full row. It wraps to a new row.
+        assert_eq!(rows, vec!["abcd".to_owned(), String::new()]);
         assert_eq!(cursor, (1, 0));
         c.insert_newline();
         assert_eq!(c.text(), "abcd\n");

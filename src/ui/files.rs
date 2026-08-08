@@ -1,5 +1,12 @@
-//! File changes view: file tree sidebar plus inline/split diff panes with
-//! inline review threads and pending-comment creation.
+// Copyright (c) [2026] Dylan Perks
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! The file changes view.
+//!
+//! This view has the file tree sidebar and the diff panes. The diff panes
+//! show inline review threads. The user can also start pending comments
+//! here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -17,8 +24,8 @@ use crate::highlight::StyledLine;
 
 use super::{
     ADD_BG, ADD_FG, Action, ApiOp, App, CURSOR_BG, ComposeIntent, DEL_BG, DEL_FG, GHOST, SELECTED,
-    bar_color, collapsed_thread_line, comment_lines, display_width, ensure_visible, expand_tabs,
-    truncate_width, wrap_text,
+    bar_color, collapsed_thread_line, comment_lines, display_width, emphasis, ensure_visible,
+    expand_tabs, truncate_width, wrap_text,
 };
 
 const CONTEXT: usize = 3;
@@ -37,19 +44,22 @@ pub struct FileView {
     pub diff: FileDiff,
     pub hl_old: Vec<StyledLine>,
     pub hl_new: Vec<StyledLine>,
-    /// Set when the file cannot be rendered as a diff (binary, error, ...).
+    /// The message that replaces the diff. Examples: a binary file, a
+    /// load error.
     pub message: Option<String>,
     pub expanded: HashSet<usize>,
     pub cursor: usize,
     pub scroll: usize,
-    /// Set on keyboard navigation: the next render scrolls the cursor (or
-    /// selected thread comment) into view. Wheel scrolling leaves it unset.
+    /// Key navigation sets this flag. Then the next render scrolls the
+    /// cursor, or the selected thread comment, into view. Wheel scrolling
+    /// does not set the flag.
     pub snap: bool,
-    /// Horizontal scroll of the code panes, in display columns.
+    /// The horizontal scroll of the code panes, in display columns.
     pub hscroll: usize,
-    /// Widest code line, used to bound horizontal scrolling.
+    /// The width of the widest code line. It limits horizontal scroll.
     pub max_line_width: usize,
-    /// Review-thread navigation sub-mode on the cursor line.
+    /// This flag is true in the thread-navigation mode on the cursor
+    /// line.
     pub in_threads: bool,
     pub thread_sel: Option<(String, String)>,
     pub collapse_override: HashMap<String, bool>,
@@ -64,7 +74,7 @@ pub struct FilesState {
     pub current: Option<String>,
     pub cache: HashMap<String, FileView>,
     pub last_head: String,
-    /// Last-rendered pane rectangles, used to route mouse-wheel events.
+    /// The pane rectangles of the last render. Mouse handlers use them.
     pub side_rect: Rect,
     pub content_rect: Rect,
 }
@@ -97,7 +107,7 @@ pub fn reconcile<B: Backend>(app: &mut App<B>) {
     {
         app.files.current = None;
     }
-    // Drop stale thread selections.
+    // Remove a thread selection that does not exist now.
     for view in app.files.cache.values_mut() {
         if let Some((tid, cid)) = view.thread_sel.clone() {
             let ok = app
@@ -112,7 +122,7 @@ pub fn reconcile<B: Backend>(app: &mut App<B>) {
 }
 
 // ---------------------------------------------------------------------------
-// File tree
+// The file tree
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -123,52 +133,54 @@ pub enum TreeRow {
 
 #[derive(Default)]
 struct TreeNode {
-    dirs: BTreeMap<String, TreeNode>,
+    dirs: BTreeMap<String, Self>,
     files: Vec<(String, usize)>,
 }
 
-/// Build the visible rows of the file tree, honoring collapsed directories.
-/// Directories sort before files, each alphabetically.
+/// Build the visible rows of the file tree. Do not enter a collapsed
+/// directory. Directories come before files. Each group is alphabetical.
+/// Walk one tree node and push its visible rows.
+fn walk_tree(
+    node: &TreeNode,
+    prefix: &str,
+    depth: usize,
+    collapsed: &HashSet<String>,
+    out: &mut Vec<TreeRow>,
+) {
+    for (name, child) in &node.dirs {
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        out.push(TreeRow::Dir {
+            path: path.clone(),
+            depth,
+        });
+        if !collapsed.contains(&path) {
+            walk_tree(child, &path, depth + 1, collapsed, out);
+        }
+    }
+    let mut files = node.files.clone();
+    files.sort();
+    for (_, idx) in files {
+        out.push(TreeRow::File { index: idx, depth });
+    }
+}
+
 pub fn build_tree(paths: &[&str], collapsed: &HashSet<String>) -> Vec<TreeRow> {
     let mut root = TreeNode::default();
     for (idx, path) in paths.iter().enumerate() {
         let mut node = &mut root;
         let parts: Vec<&str> = path.split('/').collect();
         for part in &parts[..parts.len() - 1] {
-            node = node.dirs.entry(part.to_string()).or_default();
+            node = node.dirs.entry((*part).to_owned()).or_default();
         }
         node.files
-            .push((parts.last().unwrap_or(&"").to_string(), idx));
-    }
-    fn walk(
-        node: &TreeNode,
-        prefix: &str,
-        depth: usize,
-        collapsed: &HashSet<String>,
-        out: &mut Vec<TreeRow>,
-    ) {
-        for (name, child) in &node.dirs {
-            let path = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            out.push(TreeRow::Dir {
-                path: path.clone(),
-                depth,
-            });
-            if !collapsed.contains(&path) {
-                walk(child, &path, depth + 1, collapsed, out);
-            }
-        }
-        let mut files = node.files.clone();
-        files.sort();
-        for (_, idx) in files {
-            out.push(TreeRow::File { index: idx, depth });
-        }
+            .push(((*parts.last().unwrap_or(&"")).to_owned(), idx));
     }
     let mut out = Vec::new();
-    walk(&root, "", 0, collapsed, &mut out);
+    walk_tree(&root, "", 0, collapsed, &mut out);
     out
 }
 
@@ -178,7 +190,7 @@ fn tree_rows<B: Backend>(app: &App<B>) -> Vec<TreeRow> {
 }
 
 // ---------------------------------------------------------------------------
-// File loading
+// The file loader
 // ---------------------------------------------------------------------------
 
 fn ensure_loaded<B: Backend>(app: &mut App<B>, path: &str) {
@@ -194,7 +206,7 @@ fn ensure_loaded<B: Backend>(app: &mut App<B>, path: &str) {
     let view = match (base, head) {
         (Err(e), _) | (_, Err(e)) => error_view(format!("Failed to load file: {e:#}")),
         (Ok(FileContent::Binary), _) | (_, Ok(FileContent::Binary)) => {
-            error_view("Binary file not rendered.".to_string())
+            error_view("Binary file not rendered.".to_owned())
         }
         (Ok(base), Ok(head)) => {
             let old_text = expand_lines(match &base {
@@ -232,7 +244,7 @@ fn ensure_loaded<B: Backend>(app: &mut App<B>, path: &str) {
             }
         }
     };
-    app.files.cache.insert(path.to_string(), view);
+    app.files.cache.insert(path.to_owned(), view);
 }
 
 fn error_view(message: String) -> FileView {
@@ -260,15 +272,16 @@ fn expand_lines(text: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     } else {
-        text.to_string()
+        text.to_owned()
     }
 }
 
 // ---------------------------------------------------------------------------
-// Anchors: which diff rows carry review threads
+// The anchors: the diff rows that hold review threads
 // ---------------------------------------------------------------------------
 
-/// thread indices (into `data.threads`) anchored on each row of `diff.rows`.
+/// Map each row of `diff.rows` to its thread indices. The indices point
+/// into `data.threads`.
 fn anchors(data: &PrData, path: &str, diff: &FileDiff) -> HashMap<usize, Vec<usize>> {
     let mut map: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, t) in data.threads.iter().enumerate() {
@@ -283,7 +296,8 @@ fn anchors(data: &PrData, path: &str, diff: &FileDiff) -> HashMap<usize, Vec<usi
     map
 }
 
-/// Threads anchored at the given content-list index (inline row or split row).
+/// Give the threads at one content-list index. The index is an inline
+/// row or a split row.
 fn threads_at<B: Backend>(
     app: &App<B>,
     view: &FileView,
@@ -317,8 +331,8 @@ fn threads_at<B: Backend>(
     }
 }
 
-/// Flattened (thread id, comment id) pairs navigable at a row, honoring
-/// per-thread collapse state.
+/// Give the (thread id, comment id) pairs at one row, in order. A
+/// collapsed thread supplies only its root pair.
 fn thread_items<B: Backend>(
     app: &App<B>,
     view: &FileView,
@@ -351,19 +365,12 @@ fn comment_target<B: Backend>(
     idx: usize,
 ) -> Option<(u32, DiffSide)> {
     let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
-    let row_target = |r: &DiffRow, prefer_left: bool| -> Option<(u32, DiffSide)> {
+    let row_target = |r: &DiffRow| -> Option<(u32, DiffSide)> {
         match r.kind {
             RowKind::Del => r.old_line.map(|l| (l, DiffSide::Left)),
-            RowKind::Add => r.new_line.map(|l| (l, DiffSide::Right)),
-            RowKind::Context => {
-                if prefer_left {
-                    // Context is identical on both sides; GitHub anchors
-                    // context comments on the right.
-                    r.new_line.map(|l| (l, DiffSide::Right))
-                } else {
-                    r.new_line.map(|l| (l, DiffSide::Right))
-                }
-            }
+            // A context line is equal on the two sides. GitHub attaches a
+            // context comment to the right side.
+            RowKind::Add | RowKind::Context => r.new_line.map(|l| (l, DiffSide::Right)),
         }
     };
     if app.files.split {
@@ -375,10 +382,10 @@ fn comment_target<B: Backend>(
             (sr.right, sr.left)
         };
         let r = primary.or(fallback)?;
-        row_target(&view.diff.rows[r], app.files.pane == Pane::Left)
+        row_target(&view.diff.rows[r])
     } else {
         match display.get(idx)? {
-            DisplayRow::Row(r) => row_target(&view.diff.rows[*r], false),
+            DisplayRow::Row(r) => row_target(&view.diff.rows[*r]),
             DisplayRow::Gap { .. } => None,
         }
     }
@@ -394,7 +401,7 @@ fn content_len<B: Backend>(app: &App<B>, view: &FileView) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Key handling
+// The key handlers
 // ---------------------------------------------------------------------------
 
 pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
@@ -402,10 +409,9 @@ pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action>
         KeyCode::Tab => {
             app.files.pane = match (app.files.pane, app.files.split) {
                 (Pane::Tree, false) => Pane::Content,
-                (Pane::Content, _) => Pane::Tree,
                 (Pane::Tree, true) => Pane::Left,
+                (Pane::Content | Pane::Right, _) => Pane::Tree,
                 (Pane::Left, _) => Pane::Right,
-                (Pane::Right, _) => Pane::Tree,
             };
             None
         }
@@ -426,8 +432,7 @@ pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action>
                     .files
                     .iter()
                     .find(|f| f.path == path)
-                    .map(|f| f.viewed)
-                    .unwrap_or(false);
+                    .is_some_and(|f| f.viewed);
                 return Some(Action::Api(ApiOp::SetViewed {
                     path,
                     viewed: !viewed,
@@ -441,7 +446,7 @@ pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action>
 }
 
 fn toggle_split<B: Backend>(app: &mut App<B>) {
-    // Remap the cursor so it stays on the same diff row across the toggle.
+    // Map the cursor to the same diff row in the other layout.
     let path = app.files.current.clone();
     let to_split = !app.files.split;
     if let Some(view) = path.as_ref().and_then(|p| app.files.cache.get_mut(p)) {
@@ -494,7 +499,7 @@ fn tree_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
         }
         _ => return None,
     }
-    // Showing follows the sidebar selection.
+    // The shown file follows the sidebar selection.
     let rows = tree_rows(app);
     if let Some(TreeRow::File { index, .. }) = rows.get(app.files.tree_sel) {
         let path = app.data.files[*index].path.clone();
@@ -511,7 +516,7 @@ fn content_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
         anchors(&app.data, &path, &view.diff)
     };
 
-    // Sub-mode: navigating existing threads on the cursor line.
+    // In thread-navigation mode, the thread handler gets the key.
     let in_threads = app.files.cache.get(&path)?.in_threads;
     if in_threads {
         return thread_mode_key(app, &path, &anchor_map, key);
@@ -542,8 +547,8 @@ fn content_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
             }
         }
         KeyCode::Right => {
-            // Expand a fold under the cursor; on any other row, scroll the
-            // code columns.
+            // On a fold row, expand the fold. On an other row, scroll
+            // the code columns.
             let split_mode = app.files.split;
             let view = app.files.cache.get_mut(&path)?;
             let display = display_rows(&view.diff.rows, CONTEXT, &view.expanded);
@@ -586,7 +591,7 @@ fn content_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
                 (threads, gap)
             };
             if let Some(g) = gap {
-                // Enter on a fold marker expands it too.
+                // Enter on a fold marker also expands the fold.
                 app.files.cache.get_mut(&path)?.expanded.insert(g);
             } else if threads.is_empty() {
                 open_new_thread(app, &path);
@@ -618,7 +623,7 @@ fn open_new_thread<B: Backend>(app: &mut App<B>, path: &str) {
             let side_label = if side == DiffSide::Left { "old" } else { "new" };
             app.open_compose(
                 ComposeIntent::NewThread {
-                    path: path.to_string(),
+                    path: path.to_owned(),
                     line,
                     side,
                 },
@@ -627,6 +632,55 @@ fn open_new_thread<B: Backend>(app: &mut App<B>, path: &str) {
             );
         }
         None => app.notify("This line cannot receive a comment."),
+    }
+}
+
+/// Find one thread comment by its thread id and comment id.
+fn find_thread_comment<B: Backend>(
+    app: &App<B>,
+    tid: &str,
+    cid: &str,
+) -> Option<crate::backend::Comment> {
+    app.data
+        .thread(tid)
+        .and_then(|t| t.comments.iter().find(|c| c.id == cid))
+        .cloned()
+}
+
+/// Open the reply composer for one thread.
+fn open_reply<B: Backend>(app: &mut App<B>, tid: String) {
+    let title = app.data.thread(&tid).map_or_else(
+        || "Reply".into(),
+        |t| {
+            format!(
+                "Reply to thread on {}{}",
+                t.path,
+                t.line.map(|l| format!(":{l}")).unwrap_or_default()
+            )
+        },
+    );
+    app.open_compose(
+        ComposeIntent::Reply { thread_id: tid },
+        title,
+        String::new(),
+    );
+}
+
+/// Open the edit composer for one thread comment.
+fn open_thread_edit<B: Backend>(app: &mut App<B>, tid: &str, cid: &str) {
+    if let Some(c) = find_thread_comment(app, tid, cid) {
+        if c.can_edit {
+            app.open_compose(
+                ComposeIntent::Edit {
+                    kind: c.kind,
+                    id: c.id.clone(),
+                },
+                "Edit comment".into(),
+                c.body,
+            );
+        } else {
+            app.notify("You cannot edit this comment: it is not yours.");
+        }
     }
 }
 
@@ -655,16 +709,13 @@ fn thread_mode_key<B: Backend>(
                 return content_key(app, key);
             }
             let idx = sel.as_ref().and_then(|s| items.iter().position(|i| i == s));
-            let next = match idx {
-                None => 0,
-                Some(i) => {
-                    if key.code == KeyCode::Down {
-                        (i + 1).min(items.len() - 1)
-                    } else {
-                        i.saturating_sub(1)
-                    }
+            let next = idx.map_or(0, |i| {
+                if key.code == KeyCode::Down {
+                    (i + 1).min(items.len() - 1)
+                } else {
+                    i.saturating_sub(1)
                 }
-            };
+            });
             let view = app.files.cache.get_mut(path)?;
             view.snap = true;
             view.thread_sel = Some(items[next].clone());
@@ -694,29 +745,12 @@ fn thread_mode_key<B: Backend>(
             }
         }
         KeyCode::Enter => match sel {
-            Some((tid, _)) => {
-                let title = app
-                    .data
-                    .thread(&tid)
-                    .map(|t| {
-                        format!(
-                            "Reply to thread on {}{}",
-                            t.path,
-                            t.line.map(|l| format!(":{l}")).unwrap_or_default()
-                        )
-                    })
-                    .unwrap_or_else(|| "Reply".into());
-                app.open_compose(
-                    ComposeIntent::Reply { thread_id: tid },
-                    title,
-                    String::new(),
-                );
-            }
+            Some((tid, _)) => open_reply(app, tid),
             None => open_new_thread(app, path),
         },
         KeyCode::Char('r') => {
             if let Some((tid, _)) = sel {
-                let resolved = app.data.thread(&tid).map(|t| t.resolved).unwrap_or(false);
+                let resolved = app.data.thread(&tid).is_some_and(|t| t.resolved);
                 return Some(Action::Api(ApiOp::SetResolved {
                     thread_id: tid,
                     resolved: !resolved,
@@ -724,38 +758,15 @@ fn thread_mode_key<B: Backend>(
             }
         }
         KeyCode::Char('d') => {
-            if let Some((tid, cid)) = sel {
-                let comment = app
-                    .data
-                    .thread(&tid)
-                    .and_then(|t| t.comments.iter().find(|c| c.id == cid))
-                    .cloned();
-                if let Some(c) = comment {
-                    app.request_delete(&c);
-                }
+            if let Some((tid, cid)) = sel
+                && let Some(c) = find_thread_comment(app, &tid, &cid)
+            {
+                app.request_delete(&c);
             }
         }
         KeyCode::Char('e') => {
             if let Some((tid, cid)) = sel {
-                let comment = app
-                    .data
-                    .thread(&tid)
-                    .and_then(|t| t.comments.iter().find(|c| c.id == cid))
-                    .cloned();
-                if let Some(c) = comment {
-                    if c.can_edit {
-                        app.open_compose(
-                            ComposeIntent::Edit {
-                                kind: c.kind,
-                                id: c.id.clone(),
-                            },
-                            "Edit comment".into(),
-                            c.body.clone(),
-                        );
-                    } else {
-                        app.notify("You cannot edit this comment: it is not yours.");
-                    }
-                }
+                open_thread_edit(app, &tid, &cid);
             }
         }
         _ => {}
@@ -806,7 +817,7 @@ pub fn key_hints<B: Backend>(app: &App<B>) -> Vec<(String, String)> {
 }
 
 /// Route a mouse-wheel event to the pane under the pointer: the tree moves
-/// its selection; the content pane free-scrolls.
+/// its selection. The content pane scrolls without a cursor move.
 pub fn handle_scroll<B: Backend>(app: &mut App<B>, col: u16, row: u16, down: bool) {
     let pos = Position::new(col, row);
     if app.files.side_rect.contains(pos) {
@@ -868,7 +879,7 @@ pub fn handle_click<B: Backend>(app: &mut App<B>, col: u16, row: u16) {
         content.width.saturating_sub(2),
         content.height.saturating_sub(2),
     );
-    // Row `inner.y` is the file header line; content starts below it.
+    // The row at `inner.y` is the file header. Content starts below it.
     if !inner.contains(pos) || row == inner.y {
         return;
     }
@@ -923,24 +934,21 @@ pub fn handle_click<B: Backend>(app: &mut App<B>, col: u16, row: u16) {
     if let Some(r) = brow {
         view.cursor = r;
     }
-    match bcomment {
-        Some(sel) => {
-            view.in_threads = true;
-            view.thread_sel = Some(sel);
-        }
-        None => {
-            view.in_threads = false;
-            view.thread_sel = None;
-        }
+    if let Some(sel) = bcomment {
+        view.in_threads = true;
+        view.thread_sel = Some(sel);
+    } else {
+        view.in_threads = false;
+        view.thread_sel = None;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Rendering
+// The render functions
 // ---------------------------------------------------------------------------
 
 pub fn render<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
-    // Make sure the shown file is loaded (first render after startup).
+    // Load the shown file if necessary. This occurs on the first render.
     if app.files.current.is_none() {
         let rows = tree_rows(app);
         if let Some(TreeRow::File { index, .. }) =
@@ -1022,7 +1030,7 @@ fn render_tree<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
                 ));
                 let is_current = app.files.current.as_deref() == Some(fc.path.as_str());
                 spans.push(Span::styled(
-                    name.to_string(),
+                    name.to_owned(),
                     if is_current {
                         Style::new().bold()
                     } else {
@@ -1051,8 +1059,9 @@ fn render_tree<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Drop the first `n` display columns from a styled span list (horizontal
-/// scroll). A wide character straddling the boundary is dropped whole.
+/// Remove the first `n` display columns from a styled span list. This
+/// makes the horizontal scroll. A wide character on the limit is removed
+/// as a whole.
 fn skip_cols(spans: &[(Style, String)], n: usize) -> Vec<(Style, String)> {
     if n == 0 {
         return spans.to_vec();
@@ -1082,8 +1091,9 @@ fn skip_cols(spans: &[(Style, String)], n: usize) -> Vec<(Style, String)> {
     out
 }
 
-/// Pad-or-clip a span list to exactly `width` columns, with a base style
-/// applied underneath (e.g. diff tint / cursor background).
+/// Make a span list exactly `width` columns wide. Add spaces or cut the
+/// text. Apply the base style below the spans, for example the diff tint
+/// or the cursor background.
 fn fit_spans(spans: &[(Style, String)], width: usize, base: Style) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     let mut w = 0;
@@ -1125,7 +1135,7 @@ fn styled_row(view: &FileView, row: &DiffRow) -> Vec<(Style, String)> {
 
 struct ContentBlock {
     lines: Vec<Line<'static>>,
-    /// Content-list index this block belongs to (for cursor tracking).
+    /// The content-list index of this block. The cursor logic uses it.
     row: Option<usize>,
     /// Set when this block is a thread comment: (thread id, comment id).
     comment: Option<(String, String)>,
@@ -1184,7 +1194,7 @@ fn thread_blocks<B: Backend>(
             continue;
         }
         for (ci, c) in t.comments.iter().enumerate() {
-            let bar = bar_color(sel_of(&c.id), ghost, c.pending, t.resolved);
+            let bar = bar_color(emphasis(sel_of(&c.id), ghost), c.pending, t.resolved);
             let mut lines = comment_lines(c, &app.author_badges(c), inner_w, bar, None);
             if ci == 0
                 && t.resolved
@@ -1211,10 +1221,9 @@ fn thread_blocks<B: Backend>(
     out
 }
 
-fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
-    let split_mode = app.files.split;
-    let pane = app.files.pane;
-    let title = if split_mode {
+/// Give the title of the content pane for the active pane.
+fn content_title(pane: Pane, split_mode: bool) -> String {
+    if split_mode {
         let l = if pane == Pane::Left {
             " [old] "
         } else {
@@ -1227,10 +1236,68 @@ fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
         };
         format!("{l}│{r}")
     } else if pane == Pane::Content {
-        " [changes] ".to_string()
+        " [changes] ".to_owned()
     } else {
-        " changes ".to_string()
-    };
+        " changes ".to_owned()
+    }
+}
+
+/// Build the header line of the content pane. The line shows the path, the
+/// change counts, an old path, and the viewed state.
+fn content_head_line<B: Backend>(app: &App<B>, path: &str, width: usize) -> Line<'static> {
+    use std::fmt::Write as _;
+    let fc = app.data.files.iter().find(|f| f.path == path);
+    let extra = fc
+        .map(|fc| {
+            let mut s = format!(" +{} -{}", fc.additions, fc.deletions);
+            if let Some(old) = &fc.old_path {
+                let _ = write!(s, "  (from {old})");
+            }
+            if fc.viewed {
+                s.push_str("  viewed ✓");
+            }
+            s
+        })
+        .unwrap_or_default();
+    Line::from(vec![
+        Span::styled(
+            truncate_width(path, width.saturating_sub(display_width(&extra))),
+            Style::new().bold(),
+        ),
+        Span::styled(extra, Style::new().fg(Color::DarkGray)),
+    ])
+}
+
+/// Find the scroll value that shows the target block, if snap is on.
+fn content_scroll(view: &FileView, blocks: &[ContentBlock], viewport: usize) -> usize {
+    let mut scroll = view.scroll;
+    let total: usize = blocks.iter().map(|b| b.lines.len()).sum();
+    let mut y = 0;
+    for b in blocks {
+        let h = b.lines.len();
+        let is_target = if view.in_threads {
+            match (&view.thread_sel, &b.comment) {
+                (Some(sel), Some(c)) => sel == c,
+                (None, _) => b.row == Some(view.cursor) && b.comment.is_none(),
+                _ => false,
+            }
+        } else {
+            b.row == Some(view.cursor) && b.comment.is_none()
+        };
+        if is_target {
+            if view.snap {
+                ensure_visible(&mut scroll, y, h, viewport);
+            }
+            break;
+        }
+        y += h;
+    }
+    scroll.min(total.saturating_sub(viewport))
+}
+
+fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
+    let split_mode = app.files.split;
+    let pane = app.files.pane;
     let active = matches!(pane, Pane::Content | Pane::Left | Pane::Right);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1239,7 +1306,7 @@ fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
         } else {
             Style::new().fg(Color::DarkGray)
         })
-        .title(title);
+        .title(content_title(pane, split_mode));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -1250,32 +1317,9 @@ fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
         );
         return;
     };
-    // Header line with the path inside the border title area is too long;
-    // draw it as the block's bottom title instead.
     let width = inner.width as usize;
     let viewport = (inner.height as usize).saturating_sub(1);
-    let head_line = {
-        let fc = app.data.files.iter().find(|f| f.path == path);
-        let extra = fc
-            .map(|fc| {
-                let mut s = format!(" +{} -{}", fc.additions, fc.deletions);
-                if let Some(old) = &fc.old_path {
-                    s.push_str(&format!("  (from {old})"));
-                }
-                if fc.viewed {
-                    s.push_str("  viewed ✓");
-                }
-                s
-            })
-            .unwrap_or_default();
-        Line::from(vec![
-            Span::styled(
-                truncate_width(&path, width.saturating_sub(display_width(&extra))),
-                Style::new().bold(),
-            ),
-            Span::styled(extra, Style::new().fg(Color::DarkGray)),
-        ])
-    };
+    let head_line = content_head_line(app, &path, width);
 
     let Some(view) = app.files.cache.get(&path) else {
         return;
@@ -1297,34 +1341,7 @@ fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
         build_inline_blocks(app, view, &display, &anchor_map, width)
     };
 
-    // Scroll bookkeeping against block layout.
-    let heights: Vec<usize> = blocks.iter().map(|b| b.lines.len()).collect();
-    let total: usize = heights.iter().sum();
-    let cursor = view.cursor;
-    let thread_sel = view.thread_sel.clone();
-    let in_threads = view.in_threads;
-    let snap = view.snap;
-    let mut scroll = view.scroll;
-    let mut y = 0;
-    for (b, h) in blocks.iter().zip(&heights) {
-        let is_target = if in_threads {
-            match (&thread_sel, &b.comment) {
-                (Some(sel), Some(c)) => sel == c,
-                (None, _) => b.row == Some(cursor) && b.comment.is_none(),
-                _ => false,
-            }
-        } else {
-            b.row == Some(cursor) && b.comment.is_none()
-        };
-        if is_target {
-            if snap {
-                ensure_visible(&mut scroll, y, *h, viewport);
-            }
-            break;
-        }
-        y += h;
-    }
-    scroll = scroll.min(total.saturating_sub(viewport));
+    let scroll = content_scroll(view, &blocks, viewport);
     if let Some(view) = app.files.cache.get_mut(&path) {
         view.scroll = scroll;
         view.snap = false;
@@ -1349,6 +1366,12 @@ fn render_content<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Give the width of the line-number column for a file with `lines` lines.
+fn gutter_width(lines: usize) -> usize {
+    let digits = lines.checked_ilog10().map_or(1, |d| d.saturating_add(1));
+    usize::try_from(digits).unwrap_or(3).max(3)
+}
+
 fn build_inline_blocks<B: Backend>(
     app: &App<B>,
     view: &FileView,
@@ -1356,11 +1379,7 @@ fn build_inline_blocks<B: Backend>(
     anchor_map: &HashMap<usize, Vec<usize>>,
     width: usize,
 ) -> Vec<ContentBlock> {
-    let gutter = (view.diff.new_lines.len().max(view.diff.old_lines.len()) as f32)
-        .log10()
-        .floor() as usize
-        + 1;
-    let gutter = gutter.max(3);
+    let gutter = gutter_width(view.diff.new_lines.len().max(view.diff.old_lines.len()));
     let mut out = Vec::new();
     for (idx, d) in display.iter().enumerate() {
         let cursor_here = app.files.pane == Pane::Content && !view.in_threads && idx == view.cursor;
@@ -1392,20 +1411,18 @@ fn build_inline_blocks<B: Backend>(
                 let mark = if threads.is_some() { "●" } else { " " };
                 let old = row
                     .old_line
-                    .map(|l| format!("{l:>gutter$}"))
-                    .unwrap_or_else(|| " ".repeat(gutter));
+                    .map_or_else(|| " ".repeat(gutter), |l| format!("{l:>gutter$}"));
                 let new = row
                     .new_line
-                    .map(|l| format!("{l:>gutter$}"))
-                    .unwrap_or_else(|| " ".repeat(gutter));
+                    .map_or_else(|| " ".repeat(gutter), |l| format!("{l:>gutter$}"));
                 let mut spans = vec![
                     Span::styled(
                         format!("{old} {new} "),
                         Style::new().fg(Color::DarkGray).patch(base),
                     ),
-                    Span::styled(mark.to_string(), Style::new().fg(Color::Yellow).patch(base)),
+                    Span::styled(mark.to_owned(), Style::new().fg(Color::Yellow).patch(base)),
                     Span::styled(
-                        marker.to_string(),
+                        marker.to_owned(),
                         Style::new()
                             .fg(match row.kind {
                                 RowKind::Add => ADD_FG,
@@ -1435,6 +1452,83 @@ fn build_inline_blocks<B: Backend>(
     out
 }
 
+/// The shared layout values for one split row.
+struct SplitSideCtx {
+    gutter: usize,
+    half: usize,
+    cursor_here: bool,
+}
+
+/// Build the spans of one side of one split row.
+fn split_side_spans<B: Backend>(
+    app: &App<B>,
+    view: &FileView,
+    anchor_map: &HashMap<usize, Vec<usize>>,
+    ctx: &SplitSideCtx,
+    row_idx: Option<usize>,
+    left: bool,
+) -> Vec<Span<'static>> {
+    let pane_active = if left {
+        app.files.pane == Pane::Left
+    } else {
+        app.files.pane == Pane::Right
+    };
+    row_idx.map_or_else(
+        || {
+            let base = if ctx.cursor_here && pane_active {
+                Style::new().bg(CURSOR_BG)
+            } else {
+                Style::new().bg(Color::Rgb(28, 28, 34))
+            };
+            vec![Span::styled(" ".repeat(ctx.half), base)]
+        },
+        |r| {
+            let row = &view.diff.rows[r];
+            let (marker, tint) = match row.kind {
+                RowKind::Add => ("+", Style::new().bg(ADD_BG)),
+                RowKind::Del => ("-", Style::new().bg(DEL_BG)),
+                RowKind::Context => (" ", Style::new()),
+            };
+            let base = if ctx.cursor_here && pane_active {
+                Style::new().bg(CURSOR_BG)
+            } else {
+                tint
+            };
+            let n = if left { row.old_line } else { row.new_line };
+            let gutter = ctx.gutter;
+            let num = n.map_or_else(|| " ".repeat(gutter), |l| format!("{l:>gutter$}"));
+            let mark = if anchor_map.contains_key(&r) {
+                "●"
+            } else {
+                " "
+            };
+            let mut spans = vec![
+                Span::styled(
+                    format!("{num} "),
+                    Style::new().fg(Color::DarkGray).patch(base),
+                ),
+                Span::styled(mark.to_owned(), Style::new().fg(Color::Yellow).patch(base)),
+                Span::styled(
+                    marker.to_owned(),
+                    Style::new()
+                        .fg(match row.kind {
+                            RowKind::Add => ADD_FG,
+                            RowKind::Del => DEL_FG,
+                            RowKind::Context => Color::DarkGray,
+                        })
+                        .patch(base),
+                ),
+            ];
+            spans.extend(fit_spans(
+                &skip_cols(&styled_row(view, row), view.hscroll),
+                ctx.half.saturating_sub(gutter + 3),
+                base,
+            ));
+            spans
+        },
+    )
+}
+
 fn build_split_blocks<B: Backend>(
     app: &App<B>,
     view: &FileView,
@@ -1443,11 +1537,7 @@ fn build_split_blocks<B: Backend>(
     width: usize,
 ) -> Vec<ContentBlock> {
     let split = split_rows(&view.diff.rows, display);
-    let gutter = (view.diff.new_lines.len().max(view.diff.old_lines.len()) as f32)
-        .log10()
-        .floor() as usize
-        + 1;
-    let gutter = gutter.max(3);
+    let gutter = gutter_width(view.diff.new_lines.len().max(view.diff.old_lines.len()));
     let half = width.saturating_sub(1) / 2;
     let mut out = Vec::new();
     for (idx, sr) in split.iter().enumerate() {
@@ -1466,76 +1556,23 @@ fn build_split_blocks<B: Backend>(
             });
             continue;
         }
-        let mut spans = Vec::new();
-        let side_spans = |row_idx: Option<usize>, left: bool| -> Vec<Span<'static>> {
-            let pane_active = if left {
-                app.files.pane == Pane::Left
-            } else {
-                app.files.pane == Pane::Right
-            };
-            match row_idx {
-                Some(r) => {
-                    let row = &view.diff.rows[r];
-                    let (marker, tint) = match row.kind {
-                        RowKind::Add => ("+", Style::new().bg(ADD_BG)),
-                        RowKind::Del => ("-", Style::new().bg(DEL_BG)),
-                        RowKind::Context => (" ", Style::new()),
-                    };
-                    let base = if cursor_here && pane_active {
-                        Style::new().bg(CURSOR_BG)
-                    } else {
-                        tint
-                    };
-                    let n = if left { row.old_line } else { row.new_line };
-                    let num = n
-                        .map(|l| format!("{l:>gutter$}"))
-                        .unwrap_or_else(|| " ".repeat(gutter));
-                    let has_thread = anchor_map.contains_key(&r);
-                    let mark = if has_thread { "●" } else { " " };
-                    let mut s = vec![
-                        Span::styled(
-                            format!("{num} "),
-                            Style::new().fg(Color::DarkGray).patch(base),
-                        ),
-                        Span::styled(mark.to_string(), Style::new().fg(Color::Yellow).patch(base)),
-                        Span::styled(
-                            marker.to_string(),
-                            Style::new()
-                                .fg(match row.kind {
-                                    RowKind::Add => ADD_FG,
-                                    RowKind::Del => DEL_FG,
-                                    RowKind::Context => Color::DarkGray,
-                                })
-                                .patch(base),
-                        ),
-                    ];
-                    let used = gutter + 3;
-                    s.extend(fit_spans(
-                        &skip_cols(&styled_row(view, row), view.hscroll),
-                        half.saturating_sub(used),
-                        base,
-                    ));
-                    s
-                }
-                None => {
-                    let base = if cursor_here && pane_active {
-                        Style::new().bg(CURSOR_BG)
-                    } else {
-                        Style::new().bg(Color::Rgb(28, 28, 34))
-                    };
-                    vec![Span::styled(" ".repeat(half), base)]
-                }
-            }
+        let ctx = SplitSideCtx {
+            gutter,
+            half,
+            cursor_here,
         };
-        spans.extend(side_spans(sr.left, true));
+        let mut spans = split_side_spans(app, view, anchor_map, &ctx, sr.left, true);
         spans.push(Span::styled("│", Style::new().fg(Color::DarkGray)));
-        spans.extend(side_spans(sr.right, false));
+        spans.extend(split_side_spans(
+            app, view, anchor_map, &ctx, sr.right, false,
+        ));
         out.push(ContentBlock {
             lines: vec![Line::from(spans)],
             row: Some(idx),
             comment: None,
         });
-        // Threads anchored on either side render under the pair, full width.
+        // A thread from one of the two sides shows below the pair, in
+        // full width.
         let mut threads: Vec<usize> = Vec::new();
         for side in [sr.left, sr.right] {
             if let Some(r) = side
@@ -1611,7 +1648,7 @@ mod tests {
                 TreeRow::File { index: 0, depth: 0 },
             ]
         );
-        let collapsed: HashSet<String> = ["a".to_string()].into();
+        let collapsed: HashSet<String> = ["a".to_owned()].into();
         let rows = build_tree(&paths, &collapsed);
         assert_eq!(rows.len(), 2); // a/ (collapsed) and b.rs
     }

@@ -2,6 +2,11 @@
 name = "prcli"
 version = "0.1.0"
 edition = "2024"
+description = "An interactive terminal client for the review of GitHub pull requests"
+license = "MPL-2.0"
+repository = "https://github.com/Perksey/prcli"
+keywords = ["github", "pull-request", "review", "tui", "terminal"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1"

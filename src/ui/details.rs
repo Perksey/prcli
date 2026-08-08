@@ -1,4 +1,10 @@
-//! PR details (conversation) view: description, timeline, review threads.
+// Copyright (c) [2026] Dylan Perks
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! The details (conversation) view.
+//!
+//! This view shows the description, the timeline, and the review threads.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,8 +20,8 @@ use crate::backend::{
 };
 
 use super::{
-    Action, ApiOp, App, ComposeIntent, GHOST, PENDING, SELECTED, bar_color, collapsed_thread_line,
-    comment_lines, ensure_visible,
+    Action, ApiOp, App, ComposeIntent, PENDING, bar_color, collapsed_thread_line, comment_lines,
+    emphasis, ensure_visible,
 };
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -29,15 +35,15 @@ pub enum ItemId {
 pub struct DetailsState {
     pub selected: Option<ItemId>,
     pub ghost: Option<ItemId>,
-    /// Explicit user collapse/expand overrides, by thread id.
+    /// The fold state that the user set, by thread id.
     pub collapse_override: HashMap<String, bool>,
     pub scroll: usize,
     pub scroll_to_bottom: bool,
-    /// Set on keyboard navigation: the next render scrolls the selection
-    /// into view. Mouse-wheel scrolling leaves it unset.
+    /// Key navigation sets this flag. Then the next render scrolls the
+    /// selection into view. Wheel scrolling does not set the flag.
     pub snap: bool,
     pub viewport: usize,
-    /// Last-rendered area, used to map mouse clicks to items.
+    /// The area of the last render. Click handlers use it to find items.
     pub area: Rect,
 }
 
@@ -63,8 +69,8 @@ impl DetailsState {
     }
 }
 
-/// Thread ids not attached to any review entry in the timeline (defensive:
-/// they are rendered at the end so nothing is ever hidden).
+/// Find the thread ids that no timeline review holds. The view shows them
+/// at the end. Thus no thread stays hidden.
 fn leftover_threads(data: &PrData) -> Vec<String> {
     let covered: HashSet<&str> = data
         .timeline
@@ -83,7 +89,8 @@ fn leftover_threads(data: &PrData) -> Vec<String> {
         .collect()
 }
 
-/// The navigable items, in display order, honoring collapsed threads.
+/// Give the items that the user can select, in display order. A collapsed
+/// thread supplies only its root item.
 pub fn item_order<B: Backend>(app: &App<B>) -> Vec<ItemId> {
     let data = &app.data;
     let mut out = vec![ItemId::Description];
@@ -155,30 +162,81 @@ fn comment_for<'a>(data: &'a PrData, id: &ItemId) -> Option<&'a Comment> {
 }
 
 // ---------------------------------------------------------------------------
-// Key handling
+// The key handlers
 // ---------------------------------------------------------------------------
+
+/// Move the selection one item up or down.
+fn navigate<B: Backend>(app: &mut App<B>, down: bool) {
+    let order = item_order(app);
+    if order.is_empty() {
+        return;
+    }
+    app.details.ghost = None;
+    app.details.snap = true;
+    let next = app.details.selected.as_ref().map_or(0, |sel| {
+        let idx = order.iter().position(|i| i == sel).unwrap_or(0);
+        if down {
+            (idx + 1).min(order.len() - 1)
+        } else {
+            idx.saturating_sub(1)
+        }
+    });
+    app.details.selected = Some(order[next].clone());
+}
+
+/// Open the correct composer for the Enter key.
+fn enter_key<B: Backend>(app: &mut App<B>) {
+    if let Some(ItemId::ThreadComment { thread, .. }) = app.details.selected.clone() {
+        let title = app.data.thread(&thread).map_or_else(
+            || "Reply".into(),
+            |t| {
+                format!(
+                    "Reply to thread on {}{}",
+                    t.path,
+                    t.line.map(|l| format!(":{l}")).unwrap_or_default()
+                )
+            },
+        );
+        app.open_compose(
+            ComposeIntent::Reply { thread_id: thread },
+            title,
+            String::new(),
+        );
+    } else {
+        // The selection is not a review comment, or there is no selection.
+        // Then the comment goes to the pull request itself, at the bottom
+        // of the conversation.
+        app.details.scroll_to_bottom = true;
+        app.open_compose(
+            ComposeIntent::PrComment,
+            "Comment on pull request".into(),
+            String::new(),
+        );
+    }
+}
+
+/// Open the edit composer for the selected comment.
+fn edit_key<B: Backend>(app: &mut App<B>) {
+    if let Some(sel) = app.details.selected.clone()
+        && let Some(c) = comment_for(&app.data, &sel)
+    {
+        if c.can_edit {
+            let (kind, id, body) = (c.kind, c.id.clone(), c.body.clone());
+            let title = match kind {
+                CommentKind::PrBody => "Edit PR description",
+                _ => "Edit comment",
+            };
+            app.open_compose(ComposeIntent::Edit { kind, id }, title.into(), body);
+        } else {
+            app.notify("You cannot edit this comment: it is not yours.");
+        }
+    }
+}
 
 pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Down | KeyCode::Up => {
-            let order = item_order(app);
-            if order.is_empty() {
-                return None;
-            }
-            app.details.ghost = None;
-            app.details.snap = true;
-            let next = match &app.details.selected {
-                None => 0,
-                Some(sel) => {
-                    let idx = order.iter().position(|i| i == sel).unwrap_or(0);
-                    if key.code == KeyCode::Down {
-                        (idx + 1).min(order.len() - 1)
-                    } else {
-                        idx.saturating_sub(1)
-                    }
-                }
-            };
-            app.details.selected = Some(order[next].clone());
+            navigate(app, key.code == KeyCode::Down);
             None
         }
         KeyCode::Left => {
@@ -209,45 +267,12 @@ pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action>
             None
         }
         KeyCode::Enter => {
-            match app.details.selected.clone() {
-                Some(ItemId::ThreadComment { thread, .. }) => {
-                    let title = app
-                        .data
-                        .thread(&thread)
-                        .map(|t| {
-                            format!(
-                                "Reply to thread on {}{}",
-                                t.path,
-                                t.line.map(|l| format!(":{l}")).unwrap_or_default()
-                            )
-                        })
-                        .unwrap_or_else(|| "Reply".into());
-                    app.open_compose(
-                        ComposeIntent::Reply { thread_id: thread },
-                        title,
-                        String::new(),
-                    );
-                }
-                _ => {
-                    // Not a review comment (or nothing selected): comment on
-                    // the PR itself, from the bottom of the conversation.
-                    app.details.scroll_to_bottom = true;
-                    app.open_compose(
-                        ComposeIntent::PrComment,
-                        "Comment on pull request".into(),
-                        String::new(),
-                    );
-                }
-            }
+            enter_key(app);
             None
         }
         KeyCode::Char('r') => {
             if let Some(ItemId::ThreadComment { thread, .. }) = app.details.selected.clone() {
-                let resolved = app
-                    .data
-                    .thread(&thread)
-                    .map(|t| t.resolved)
-                    .unwrap_or(false);
+                let resolved = app.data.thread(&thread).is_some_and(|t| t.resolved);
                 return Some(Action::Api(ApiOp::SetResolved {
                     thread_id: thread,
                     resolved: !resolved,
@@ -256,20 +281,7 @@ pub fn handle_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action>
             None
         }
         KeyCode::Char('e') => {
-            if let Some(sel) = app.details.selected.clone()
-                && let Some(c) = comment_for(&app.data, &sel)
-            {
-                if c.can_edit {
-                    let (kind, id, body) = (c.kind, c.id.clone(), c.body.clone());
-                    let title = match kind {
-                        CommentKind::PrBody => "Edit PR description",
-                        _ => "Edit comment",
-                    };
-                    app.open_compose(ComposeIntent::Edit { kind, id }, title.into(), body);
-                } else {
-                    app.notify("You cannot edit this comment: it is not yours.");
-                }
-            }
+            edit_key(app);
             None
         }
         KeyCode::Char('d') => {
@@ -297,7 +309,7 @@ pub fn key_hints<B: Backend>(app: &App<B>) -> Vec<(String, String)> {
     let mut keys: Vec<(String, String)> = vec![("↑↓".into(), "navigate".into())];
     match &app.details.selected {
         Some(ItemId::ThreadComment { thread, .. }) => {
-            let resolved = app.data.thread(thread).map(|t| t.resolved).unwrap_or(false);
+            let resolved = app.data.thread(thread).is_some_and(|t| t.resolved);
             keys.push(("←→".into(), "collapse/expand".into()));
             keys.push(("Enter".into(), "reply".into()));
             keys.push(("e".into(), "edit".into()));
@@ -346,7 +358,7 @@ pub fn handle_click<B: Backend>(app: &mut App<B>, col: u16, row: u16) {
 }
 
 // ---------------------------------------------------------------------------
-// Rendering
+// The render functions
 // ---------------------------------------------------------------------------
 
 struct BlockSpec {
@@ -354,7 +366,7 @@ struct BlockSpec {
     item: Option<ItemId>,
 }
 
-fn state_color(state: ReviewState) -> Color {
+const fn state_color(state: ReviewState) -> Color {
     match state {
         ReviewState::Approved => Color::Green,
         ReviewState::ChangesRequested => Color::Red,
@@ -370,136 +382,159 @@ fn indent(mut lines: Vec<Line<'static>>, pad: &'static str) -> Vec<Line<'static>
     lines
 }
 
-fn build_blocks<B: Backend>(app: &App<B>, width: usize) -> Vec<BlockSpec> {
+/// Give the selection state of one item.
+fn item_emphasis<B: Backend>(app: &App<B>, id: &ItemId) -> super::Emphasis {
+    emphasis(
+        app.details.selected.as_ref() == Some(id),
+        app.details.ghost.as_ref() == Some(id),
+    )
+}
+
+/// Build the block for one comment.
+fn comment_block<B: Backend>(
+    app: &App<B>,
+    c: &Comment,
+    id: ItemId,
+    extra: Option<&str>,
+    override_bar: Option<Color>,
+    width: usize,
+) -> BlockSpec {
+    let emph = item_emphasis(app, &id);
+    let bar = match (emph, override_bar) {
+        (super::Emphasis::Normal, Some(color)) => color,
+        _ => bar_color(emph, c.pending, false),
+    };
+    let mut lines = comment_lines(c, &app.author_badges(c), width, bar, extra);
+    lines.push(Line::raw(""));
+    BlockSpec {
+        lines,
+        item: Some(id),
+    }
+}
+
+/// Build the blocks for one review thread: the context line, the root
+/// comment, and the replies.
+fn thread_blocks<B: Backend>(app: &App<B>, tid: &str, width: usize) -> Vec<BlockSpec> {
     let data = &app.data;
-    let sel = &app.details.selected;
-    let ghost = &app.details.ghost;
-    let mut blocks = Vec::new();
-
-    let is_sel = |id: &ItemId| Some(id) == sel.as_ref();
-    let is_ghost = |id: &ItemId| Some(id) == ghost.as_ref();
-
-    let push_comment = |blocks: &mut Vec<BlockSpec>,
-                        c: &Comment,
-                        id: ItemId,
-                        extra: Option<&str>,
-                        bar: Option<Color>| {
-        let bar = bar.unwrap_or_else(|| bar_color(is_sel(&id), is_ghost(&id), c.pending, false));
-        let bar = if is_sel(&id) {
-            SELECTED
-        } else if is_ghost(&id) {
-            GHOST
-        } else {
-            bar
+    let Some(t) = data.thread(tid) else {
+        return Vec::new();
+    };
+    let Some(root) = t.comments.first() else {
+        return Vec::new();
+    };
+    let root_id = ItemId::ThreadComment {
+        thread: t.id.clone(),
+        comment: root.id.clone(),
+    };
+    let root_emph = item_emphasis(app, &root_id);
+    if app.details.collapsed(t) {
+        let line = collapsed_thread_line(
+            t,
+            root_emph == super::Emphasis::Selected,
+            root_emph == super::Emphasis::Ghost,
+            width,
+        );
+        return vec![BlockSpec {
+            lines: vec![line, Line::raw("")],
+            item: Some(root_id),
+        }];
+    }
+    // The first block holds the context line and the root comment.
+    let mut ctx = format!(
+        "▾ {}{}",
+        t.path,
+        t.line.map(|l| format!(":{l}")).unwrap_or_default()
+    );
+    if t.resolved {
+        ctx.push_str("  [resolved]");
+    }
+    if t.outdated {
+        ctx.push_str("  [outdated]");
+    }
+    let mut lines = vec![Line::from(Span::styled(
+        ctx,
+        Style::new().fg(Color::DarkGray).italic(),
+    ))];
+    lines.extend(comment_lines(
+        root,
+        &app.author_badges(root),
+        width,
+        bar_color(root_emph, root.pending, t.resolved),
+        None,
+    ));
+    let mut blocks = vec![BlockSpec {
+        lines,
+        item: Some(root_id),
+    }];
+    for c in &t.comments[1..] {
+        let id = ItemId::ThreadComment {
+            thread: t.id.clone(),
+            comment: c.id.clone(),
         };
-        let mut lines = comment_lines(c, &app.author_badges(c), width, bar, extra);
-        lines.push(Line::raw(""));
+        let bar = bar_color(item_emphasis(app, &id), c.pending, t.resolved);
+        let lines = indent(
+            comment_lines(c, &app.author_badges(c), width.saturating_sub(4), bar, None),
+            "    ",
+        );
         blocks.push(BlockSpec {
             lines,
             item: Some(id),
         });
-    };
+    }
+    blocks.push(BlockSpec {
+        lines: vec![Line::raw("")],
+        item: None,
+    });
+    blocks
+}
 
-    // Description first, treated as a comment.
-    push_comment(
-        &mut blocks,
+/// Build the block for one timeline event.
+fn event_block(icon: &str, text: &str, date: Option<chrono::DateTime<chrono::Utc>>) -> BlockSpec {
+    let when = date
+        .map(|d| format!("  {}", d.format("%Y-%m-%d %H:%M")))
+        .unwrap_or_default();
+    BlockSpec {
+        lines: vec![
+            Line::from(vec![
+                Span::styled(format!(" {icon} "), Style::new().fg(Color::DarkGray)),
+                Span::styled(text.to_owned(), Style::new().fg(Color::Gray)),
+                Span::styled(when, Style::new().fg(Color::DarkGray)),
+            ]),
+            Line::raw(""),
+        ],
+        item: None,
+    }
+}
+
+/// Build all display blocks of the conversation, in order.
+fn build_blocks<B: Backend>(app: &App<B>, width: usize) -> Vec<BlockSpec> {
+    let data = &app.data;
+    let mut blocks = Vec::new();
+
+    // The description comes first. It is a comment for the interface.
+    blocks.push(comment_block(
+        app,
         &data.description,
         ItemId::Description,
         Some("(description)"),
         None,
-    );
-
-    let push_thread = |blocks: &mut Vec<BlockSpec>, tid: &str| {
-        let Some(t) = data.thread(tid) else { return };
-        let Some(root) = t.comments.first() else {
-            return;
-        };
-        let root_id = ItemId::ThreadComment {
-            thread: t.id.clone(),
-            comment: root.id.clone(),
-        };
-        if app.details.collapsed(t) {
-            let line = collapsed_thread_line(t, is_sel(&root_id), is_ghost(&root_id), width);
-            blocks.push(BlockSpec {
-                lines: vec![line, Line::raw("")],
-                item: Some(root_id),
-            });
-            return;
-        }
-        // Context line + root comment.
-        let mut ctx = format!(
-            "▾ {}{}",
-            t.path,
-            t.line.map(|l| format!(":{l}")).unwrap_or_default()
-        );
-        if t.resolved {
-            ctx.push_str("  [resolved]");
-        }
-        if t.outdated {
-            ctx.push_str("  [outdated]");
-        }
-        let mut lines = vec![Line::from(Span::styled(
-            ctx,
-            Style::new().fg(Color::DarkGray).italic(),
-        ))];
-        let bar = bar_color(
-            is_sel(&root_id),
-            is_ghost(&root_id),
-            root.pending,
-            t.resolved,
-        );
-        lines.extend(comment_lines(
-            root,
-            &app.author_badges(root),
-            width,
-            bar,
-            None,
-        ));
-        blocks.push(BlockSpec {
-            lines,
-            item: Some(root_id),
-        });
-        for c in &t.comments[1..] {
-            let id = ItemId::ThreadComment {
-                thread: t.id.clone(),
-                comment: c.id.clone(),
-            };
-            let bar = bar_color(is_sel(&id), is_ghost(&id), c.pending, t.resolved);
-            let lines = indent(
-                comment_lines(c, &app.author_badges(c), width.saturating_sub(4), bar, None),
-                "    ",
-            );
-            blocks.push(BlockSpec {
-                lines,
-                item: Some(id),
-            });
-        }
-        blocks.push(BlockSpec {
-            lines: vec![Line::raw("")],
-            item: None,
-        });
-    };
+        width,
+    ));
 
     for entry in &data.timeline {
         match entry {
             TimelineEntry::Comment(c) => {
-                push_comment(&mut blocks, c, ItemId::Issue(c.id.clone()), None, None);
+                blocks.push(comment_block(
+                    app,
+                    c,
+                    ItemId::Issue(c.id.clone()),
+                    None,
+                    None,
+                    width,
+                ));
             }
             TimelineEntry::Event { icon, text, date } => {
-                let when = date
-                    .map(|d| format!("  {}", d.format("%Y-%m-%d %H:%M")))
-                    .unwrap_or_default();
-                blocks.push(BlockSpec {
-                    lines: vec![
-                        Line::from(vec![
-                            Span::styled(format!(" {icon} "), Style::new().fg(Color::DarkGray)),
-                            Span::styled(text.clone(), Style::new().fg(Color::Gray)),
-                            Span::styled(when, Style::new().fg(Color::DarkGray)),
-                        ]),
-                        Line::raw(""),
-                    ],
-                    item: None,
-                });
+                blocks.push(event_block(icon, text, *date));
             }
             TimelineEntry::Review {
                 id,
@@ -507,22 +542,22 @@ fn build_blocks<B: Backend>(app: &App<B>, width: usize) -> Vec<BlockSpec> {
                 comment,
                 thread_ids,
             } => {
-                let hid = ItemId::ReviewHeader(id.clone());
-                push_comment(
-                    &mut blocks,
+                blocks.push(comment_block(
+                    app,
                     comment,
-                    hid,
+                    ItemId::ReviewHeader(id.clone()),
                     Some(state.verb()),
                     Some(state_color(*state)),
-                );
+                    width,
+                ));
                 for tid in thread_ids {
-                    push_thread(&mut blocks, tid);
+                    blocks.extend(thread_blocks(app, tid, width));
                 }
             }
         }
     }
     for tid in leftover_threads(data) {
-        push_thread(&mut blocks, &tid);
+        blocks.extend(thread_blocks(app, &tid, width));
     }
     blocks
 }
@@ -556,9 +591,9 @@ pub fn render<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     app.details.snap = false;
     app.details.scroll = app.details.scroll.min(max_scroll);
 
-    let all: Vec<Line> = blocks.into_iter().flat_map(|b| b.lines).collect();
-    let visible: Vec<Line> = all
+    let visible: Vec<Line> = blocks
         .into_iter()
+        .flat_map(|b| b.lines)
         .skip(app.details.scroll)
         .take(viewport)
         .collect();

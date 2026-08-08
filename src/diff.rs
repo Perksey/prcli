@@ -1,5 +1,11 @@
-//! Local diff computation. Base and head blobs are fetched in full and
-//! diffed here, so changes are never truncated regardless of PR size.
+// Copyright (c) [2026] Dylan Perks
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! Local diff computation.
+//!
+//! The application downloads the two full file versions and compares them
+//! here. Thus the diff is always complete, for each pull request size.
 
 use std::collections::HashSet;
 
@@ -14,13 +20,13 @@ pub enum RowKind {
     Add,
 }
 
-/// One line of the computed diff over the whole file.
+/// One line of the diff across the full file.
 #[derive(Debug, Clone, Copy)]
 pub struct DiffRow {
     pub kind: RowKind,
-    /// 1-based line number in the base file.
+    /// The line number in the base file. The first line is line 1.
     pub old_line: Option<u32>,
-    /// 1-based line number in the head file.
+    /// The line number in the head file. The first line is line 1.
     pub new_line: Option<u32>,
 }
 
@@ -31,7 +37,13 @@ pub struct FileDiff {
     pub new_lines: Vec<String>,
 }
 
+/// Change a zero-based index into a one-based line number.
+fn line_no(index: usize) -> u32 {
+    u32::try_from(index).map_or(u32::MAX, |i| i.saturating_add(1))
+}
+
 impl FileDiff {
+    /// Compare the two texts and record one row for each line.
     pub fn compute(old: &str, new: &str) -> Self {
         let diff = TextDiff::from_lines(old, new);
         let mut rows = Vec::new();
@@ -39,11 +51,11 @@ impl FileDiff {
             let (kind, old_line, new_line) = match change.tag() {
                 ChangeTag::Equal => (
                     RowKind::Context,
-                    change.old_index().map(|i| i as u32 + 1),
-                    change.new_index().map(|i| i as u32 + 1),
+                    change.old_index().map(line_no),
+                    change.new_index().map(line_no),
                 ),
-                ChangeTag::Delete => (RowKind::Del, change.old_index().map(|i| i as u32 + 1), None),
-                ChangeTag::Insert => (RowKind::Add, None, change.new_index().map(|i| i as u32 + 1)),
+                ChangeTag::Delete => (RowKind::Del, change.old_index().map(line_no), None),
+                ChangeTag::Insert => (RowKind::Add, None, change.new_index().map(line_no)),
             };
             rows.push(DiffRow {
                 kind,
@@ -51,14 +63,14 @@ impl FileDiff {
                 new_line,
             });
         }
-        FileDiff {
+        Self {
             rows,
             old_lines: old.lines().map(String::from).collect(),
             new_lines: new.lines().map(String::from).collect(),
         }
     }
 
-    /// Index of the row a review comment anchors to.
+    /// Find the index of the row that holds a review comment.
     pub fn find_row(&self, side: DiffSide, line: u32) -> Option<usize> {
         match side {
             DiffSide::Left => self
@@ -71,21 +83,21 @@ impl FileDiff {
     }
 }
 
-/// A row of the rendered (folded) diff: either a real diff row or a marker
-/// standing in for a fold of hidden context lines.
+/// One row of the folded diff. A row is a real diff row or a fold marker.
+/// A fold marker replaces a group of hidden context lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayRow {
     Row(usize),
-    /// `gap` is a stable index usable to expand this fold; `hidden` is the
-    /// number of rows folded away.
+    /// The `gap` value is a stable index. Use it to expand this fold. The
+    /// `hidden` value is the number of rows in the fold.
     Gap {
         gap: usize,
         hidden: usize,
     },
 }
 
-/// Fold unchanged lines further than `context` lines from any change, except
-/// for gaps whose index is in `expanded`.
+/// Fold the unchanged lines that are more than `context` lines away from a
+/// change. Do not fold a gap that has its index in `expanded`.
 pub fn display_rows(
     rows: &[DiffRow],
     context: usize,
@@ -127,15 +139,18 @@ pub fn display_rows(
     out
 }
 
-/// One row of the split (side-by-side) view. Deleted and added runs are
-/// paired up; context and gap rows span both panes.
+/// One row of the split (side-by-side) view. The build step aligns each
+/// deleted run with the related added run. A context row and a gap row use
+/// the two panes together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitRow {
     pub left: Option<usize>,
     pub right: Option<usize>,
-    pub gap: Option<(usize, usize)>, // (gap index, hidden count)
+    /// The fold data as (gap index, hidden count).
+    pub gap: Option<(usize, usize)>,
 }
 
+/// Build the split-view rows from the folded diff rows.
 pub fn split_rows(rows: &[DiffRow], display: &[DisplayRow]) -> Vec<SplitRow> {
     let mut out = Vec::new();
     let mut dels: Vec<usize> = Vec::new();
@@ -181,11 +196,18 @@ pub fn split_rows(rows: &[DiffRow], display: &[DisplayRow]) -> Vec<SplitRow> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn nums(s: &str, n: usize) -> String {
-        (1..=n).map(|i| format!("{s}{i}\n")).collect()
+        let mut out = String::new();
+        for i in 1..=n {
+            let _ = writeln!(out, "{s}{i}");
+        }
+        out
     }
 
     #[test]
@@ -221,12 +243,12 @@ mod tests {
 
     #[test]
     fn folding_and_expansion() {
-        // 20 identical lines, one change in the middle.
+        // The input has 20 equal lines and one change in the middle.
         let old = nums("l", 20);
         let new = old.replace("l10\n", "L10\n");
         let d = FileDiff::compute(&old, &new);
         let display = display_rows(&d.rows, 3, &HashSet::new());
-        // Leading gap, 3 ctx, del, add, 3 ctx, trailing gap.
+        // The output is: gap, 3 context, del, add, 3 context, gap.
         assert!(matches!(display[0], DisplayRow::Gap { gap: 0, hidden: 6 }));
         assert!(matches!(
             display.last(),
@@ -234,7 +256,7 @@ mod tests {
         ));
         assert_eq!(display.len(), 1 + 3 + 2 + 3 + 1);
 
-        let expanded: HashSet<usize> = [0].into_iter().collect();
+        let expanded: HashSet<usize> = std::iter::once(0).collect();
         let display = display_rows(&d.rows, 3, &expanded);
         assert!(matches!(display[0], DisplayRow::Row(0)));
         assert!(matches!(
@@ -256,7 +278,7 @@ mod tests {
         let d = FileDiff::compute("a\nx\ny\nb\n", "a\nX\nb\n");
         let display = display_rows(&d.rows, 3, &HashSet::new());
         let split = split_rows(&d.rows, &display);
-        // ctx a | a ; x | X ; y | - ; ctx b | b
+        // The pairs are: (a, a), (x, X), (y, empty), (b, b).
         assert_eq!(split.len(), 4);
         assert_eq!(split[0].left, split[0].right);
         assert_eq!(d.rows[split[1].left.unwrap()].kind, RowKind::Del);

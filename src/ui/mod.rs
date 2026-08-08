@@ -1,5 +1,12 @@
-//! Application shell: terminal lifecycle, event loop, overlays (composer,
-//! dialogs), API-call plumbing and rendering helpers shared by both views.
+// Copyright (c) [2026] Dylan Perks
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! The application shell.
+//!
+//! This module controls the terminal, the event loop, and the overlays
+//! (the composer and the dialogs). It sends the API calls. It also has the
+//! render helpers that the two views share.
 
 pub mod composer;
 pub mod details;
@@ -26,7 +33,7 @@ use composer::Composer;
 use details::DetailsState;
 use files::FilesState;
 
-// Palette.
+// The color palette.
 pub const SELECTED: Color = Color::Cyan;
 pub const GHOST: Color = Color::DarkGray;
 pub const PENDING: Color = Color::Yellow;
@@ -65,8 +72,8 @@ pub enum ComposeIntent {
 }
 
 impl ComposeIntent {
-    fn single_line(&self) -> bool {
-        matches!(self, ComposeIntent::EditTitle)
+    const fn single_line(&self) -> bool {
+        matches!(self, Self::EditTitle)
     }
 }
 
@@ -82,8 +89,8 @@ pub enum Overlay {
     ConfirmDiscard {
         resume: ComposeState,
     },
-    /// Choose whether a composed reply posts immediately (the default) or
-    /// joins the viewer's pending review.
+    /// Ask where a reply must go. The default posts it immediately. The
+    /// other option puts it in the pending review of the viewer.
     ReplyChoice {
         resume: ComposeState,
     },
@@ -97,7 +104,7 @@ pub enum Overlay {
     },
 }
 
-/// A mutation to perform against the backend.
+/// One mutation for the backend.
 pub enum ApiOp {
     PostPrComment {
         body: String,
@@ -140,17 +147,17 @@ pub enum ApiOp {
 }
 
 impl ApiOp {
-    fn busy_text(&self) -> &'static str {
+    const fn busy_text(&self) -> &'static str {
         match self {
-            ApiOp::PostPrComment { .. } => "Posting comment...",
-            ApiOp::Reply { .. } => "Posting reply...",
-            ApiOp::NewThread { .. } => "Adding pending review comment...",
-            ApiOp::EditComment { .. } => "Saving edit...",
-            ApiOp::DeleteComment { .. } => "Deleting comment...",
-            ApiOp::SetResolved { .. } => "Updating thread...",
-            ApiOp::SubmitReview { .. } => "Submitting review...",
-            ApiOp::SetViewed { .. } => "Updating viewed state...",
-            ApiOp::SetTitle { .. } => "Updating title...",
+            Self::PostPrComment { .. } => "Posting comment...",
+            Self::Reply { .. } => "Posting reply...",
+            Self::NewThread { .. } => "Adding pending review comment...",
+            Self::EditComment { .. } => "Saving edit...",
+            Self::DeleteComment { .. } => "Deleting comment...",
+            Self::SetResolved { .. } => "Updating thread...",
+            Self::SubmitReview { .. } => "Submitting review...",
+            Self::SetViewed { .. } => "Updating viewed state...",
+            Self::SetTitle { .. } => "Updating title...",
         }
     }
 }
@@ -212,8 +219,9 @@ fn run_inner<B: Backend>(
         shift_enter,
         highlighter: Highlighter::new(),
     };
-    // Baseline for head-change detection: without this, the first refresh
-    // would wrongly invalidate all per-file view state.
+    // Set the base value for head-change detection. Without it, the
+    // first refresh looks like a head change. That change would remove all
+    // per-file view state.
     app.files.last_head = app.data.head.clone();
     loop {
         terminal.draw(|f| app.render(f))?;
@@ -223,7 +231,7 @@ fn run_inner<B: Backend>(
             {
                 match app.handle_key(key) {
                     Some(Action::Quit) => break,
-                    Some(Action::Api(op)) => app.execute_api(terminal, op)?,
+                    Some(Action::Api(op)) => app.execute_api(terminal, &op)?,
                     None => {}
                 }
             }
@@ -246,7 +254,7 @@ fn draw_splash(terminal: &mut DefaultTerminal, msg: &str) -> Result<()> {
 
 impl<B: Backend> App<B> {
     // -------------------------------------------------------------------
-    // Key handling
+    // The key handlers
     // -------------------------------------------------------------------
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -292,7 +300,8 @@ impl<B: Backend> App<B> {
                 let down = me.kind == MouseEventKind::ScrollDown;
                 match self.view {
                     View::Details => {
-                        // Free scrolling; render clamps to the content height.
+                        // Scroll without a limit. The render step clamps
+                        // the value to the content height.
                         self.details.scroll = if down {
                             self.details.scroll.saturating_add(3)
                         } else {
@@ -310,7 +319,8 @@ impl<B: Backend> App<B> {
         }
     }
 
-    /// Ask for confirmation before deleting `c`, or explain why it can't be.
+    /// Ask for confirmation before the deletion of `c`. If deletion is
+    /// not possible, tell the user why.
     pub fn request_delete(&mut self, c: &Comment) {
         match c.kind {
             CommentKind::PrBody => self.notify("The PR description cannot be deleted."),
@@ -356,20 +366,20 @@ impl<B: Backend> App<B> {
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Option<Action> {
         let overlay = self.overlay.take()?;
         match overlay {
-            Overlay::Notify { msg: _, resume } => {
-                // Any key dismisses the notification.
+            Overlay::Notify { resume, .. } => {
+                // Each key closes the notification.
                 self.overlay = resume.map(Overlay::Compose);
                 None
             }
             Overlay::ConfirmDiscard { resume } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => None,
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => None,
                 _ => {
                     self.overlay = Some(Overlay::Compose(resume));
                     None
                 }
             },
             Overlay::ConfirmDelete { kind, id } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     Some(Action::Api(ApiOp::DeleteComment { kind, id }))
                 }
                 _ => None,
@@ -381,11 +391,10 @@ impl<B: Backend> App<B> {
                 };
                 let body = resume.composer.text();
                 match key.code {
-                    KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('p')
-                        if !thread_id.is_empty() =>
-                    {
+                    KeyCode::Enter | KeyCode::Char('i' | 'p') if !thread_id.is_empty() => {
                         let pending = key.code == KeyCode::Char('p');
-                        // Restore the composer so a failure resumes into it.
+                        // Put the composer back. Then a failure returns
+                        // the user to it.
                         self.overlay = Some(Overlay::Compose(resume));
                         Some(Action::Api(ApiOp::Reply {
                             thread_id,
@@ -394,7 +403,7 @@ impl<B: Backend> App<B> {
                         }))
                     }
                     _ => {
-                        // Esc (or anything else): back to the composer.
+                        // Esc, or an other key, goes back to the composer.
                         self.overlay = Some(Overlay::Compose(resume));
                         None
                     }
@@ -463,8 +472,8 @@ impl<B: Backend> App<B> {
     fn submit_compose(&mut self, cs: ComposeState) -> Option<Action> {
         let body = cs.composer.text();
         let empty = body.trim().is_empty();
-        // Empty bodies are rejected by the forge for everything except
-        // approve/request-changes reviews; silently keep the composer open.
+        // The forge refuses an empty text, except for an approval or a
+        // change request. For an empty text, keep the composer open.
         let needs_body = !matches!(
             cs.intent,
             ComposeIntent::ReviewSubmit { event } if !event.requires_body()
@@ -480,9 +489,9 @@ impl<B: Backend> App<B> {
             }
             return None;
         }
-        // Replies ask where they should go — unless the thread itself is
-        // still a pending draft, where appending to the pending review is
-        // the only coherent destination.
+        // A reply asks the user where it must go. But if the thread is a
+        // pending draft, only the pending review is possible. Then do not
+        // ask.
         if let ComposeIntent::Reply { thread_id } = &cs.intent {
             let root_pending = self
                 .data
@@ -526,17 +535,18 @@ impl<B: Backend> App<B> {
     }
 
     // -------------------------------------------------------------------
-    // API execution
+    // The API calls
     // -------------------------------------------------------------------
 
-    fn execute_api(&mut self, terminal: &mut DefaultTerminal, op: ApiOp) -> Result<()> {
-        self.busy = Some(op.busy_text().to_string());
+    fn execute_api(&mut self, terminal: &mut DefaultTerminal, op: &ApiOp) -> Result<()> {
+        self.busy = Some(op.busy_text().to_owned());
         terminal.draw(|f| self.render(f))?;
 
-        // `SetViewed` is cheap and frequent: apply locally without a reload.
+        // A viewed-state change is small and frequent. Apply it locally
+        // and do not reload.
         let skip_reload = matches!(op, ApiOp::SetViewed { .. });
 
-        let result = match &op {
+        let result = match op {
             ApiOp::PostPrComment { body } => self.rt.block_on(self.backend.post_pr_comment(body)),
             ApiOp::Reply {
                 thread_id,
@@ -582,8 +592,8 @@ impl<B: Backend> App<B> {
 
         match result {
             Ok(()) => {
-                // The mutation succeeded, so a composer overlay has served its
-                // purpose either way.
+                // The mutation was applied. Thus the composer overlay is
+                // not necessary now.
                 self.overlay = None;
                 if skip_reload {
                     if let ApiOp::SetViewed { path, viewed } = &op
@@ -626,27 +636,28 @@ impl<B: Backend> App<B> {
         files::reconcile(self);
     }
 
-    pub fn notify(&mut self, msg: impl Into<String>) {
+    pub fn notify<M: Into<String>>(&mut self, msg: M) {
         self.overlay = Some(Overlay::Notify {
             msg: msg.into(),
             resume: None,
         });
     }
 
-    /// Badges shown next to a comment author: PR-author marker plus any role.
+    /// Give the badges for a comment author: the author marker and the
+    /// role.
     pub fn author_badges(&self, c: &Comment) -> Vec<String> {
         let mut badges = Vec::new();
         if c.author == self.data.author {
-            badges.push("Author".to_string());
+            badges.push("Author".to_owned());
         }
         if let Some(role) = c.role.label() {
-            badges.push(role.to_string());
+            badges.push(role.to_owned());
         }
         badges
     }
 
     // -------------------------------------------------------------------
-    // Rendering
+    // The render functions
     // -------------------------------------------------------------------
 
     fn render(&mut self, f: &mut Frame) {
@@ -709,7 +720,7 @@ impl<B: Backend> App<B> {
         );
     }
 
-    /// The key hints for the current UI state.
+    /// Give the key hints for the current interface state.
     fn current_keys(&self) -> Vec<(String, String)> {
         let newline_key = if self.shift_enter {
             "S-Enter"
@@ -782,7 +793,7 @@ impl<B: Backend> App<B> {
     fn render_overlay(&self, f: &mut Frame, body: Rect) {
         match &self.overlay {
             None => {}
-            Some(Overlay::Compose(cs)) => self.render_compose(f, body, cs),
+            Some(Overlay::Compose(cs)) => render_compose(f, body, cs),
             Some(Overlay::ConfirmDiscard { .. }) => {
                 render_dialog(
                     f,
@@ -830,54 +841,60 @@ impl<B: Backend> App<B> {
             }
             Some(Overlay::Notify { msg, .. }) => {
                 let wrapped = wrap_text(msg, (body.width.saturating_sub(8)) as usize);
-                let mut lines: Vec<&str> = wrapped.iter().map(|s| s.as_str()).collect();
+                let mut lines: Vec<&str> =
+                    wrapped.iter().map(std::string::String::as_str).collect();
                 lines.push("");
                 lines.push("press any key");
                 render_dialog(f, body, "Notice", &lines, Color::Yellow);
             }
         }
     }
+}
 
-    fn render_compose(&self, f: &mut Frame, body: Rect, cs: &ComposeState) {
-        let width = body.width.saturating_sub(4).max(10);
-        let inner_width = (width - 2) as usize;
-        let (rows, cursor) = cs.composer.wrapped(inner_width);
-        let want = (rows.len() as u16 + 2).clamp(3, body.height.max(3));
-        let area = Rect::new(
-            body.x + 2,
-            body.y + body.height.saturating_sub(want),
-            width,
-            want,
-        );
-        f.render_widget(Clear, area);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::new().fg(SELECTED))
-            .title(format!(" {} ", cs.title));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        // Keep the cursor row in view.
-        let visible = (inner.height as usize).max(1);
-        let scroll = cursor.0.saturating_sub(visible - 1);
-        let text: Vec<Line> = rows
-            .iter()
-            .skip(scroll)
-            .take(visible)
-            .map(|r| Line::from(r.as_str()))
-            .collect();
-        f.render_widget(Paragraph::new(text), inner);
-        let cur_y = inner.y + (cursor.0 - scroll) as u16;
-        let cur_x = inner.x + (cursor.1 as u16).min(inner.width.saturating_sub(1));
-        if cur_y < inner.y + inner.height {
-            f.set_cursor_position((cur_x, cur_y));
-        }
+fn render_compose(f: &mut Frame, body: Rect, cs: &ComposeState) {
+    let width = body.width.saturating_sub(4).max(10);
+    let inner_width = (width - 2) as usize;
+    let (rows, cursor) = cs.composer.wrapped(inner_width);
+    let want = clamp_u16(rows.len())
+        .saturating_add(2)
+        .clamp(3, body.height.max(3));
+    let area = Rect::new(
+        body.x + 2,
+        body.y + body.height.saturating_sub(want),
+        width,
+        want,
+    );
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(SELECTED))
+        .title(format!(" {} ", cs.title));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    // Keep the cursor row visible.
+    let visible = (inner.height as usize).max(1);
+    let scroll = cursor.0.saturating_sub(visible - 1);
+    let text: Vec<Line> = rows
+        .iter()
+        .skip(scroll)
+        .take(visible)
+        .map(|r| Line::from(r.as_str()))
+        .collect();
+    f.render_widget(Paragraph::new(text), inner);
+    let cur_y = inner.y + clamp_u16(cursor.0 - scroll);
+    let cur_x = inner.x + clamp_u16(cursor.1).min(inner.width.saturating_sub(1));
+    if cur_y < inner.y + inner.height {
+        f.set_cursor_position((cur_x, cur_y));
     }
 }
 
 fn render_dialog(f: &mut Frame, body: Rect, title: &str, lines: &[&str], color: Color) {
-    let width = (lines.iter().map(|l| display_width(l)).max().unwrap_or(0) as u16 + 6)
+    let width = clamp_u16(lines.iter().map(|l| display_width(l)).max().unwrap_or(0))
+        .saturating_add(6)
         .clamp(30, body.width.saturating_sub(4).max(30));
-    let height = (lines.len() as u16 + 2).min(body.height.saturating_sub(2).max(3));
+    let height = clamp_u16(lines.len())
+        .saturating_add(2)
+        .min(body.height.saturating_sub(2).max(3));
     let area = Rect::new(
         body.x + (body.width.saturating_sub(width)) / 2,
         body.y + (body.height.saturating_sub(height)) / 2,
@@ -896,17 +913,18 @@ fn render_dialog(f: &mut Frame, body: Rect, title: &str, lines: &[&str], color: 
 }
 
 // ---------------------------------------------------------------------------
-// Text helpers
+// The text helpers
 // ---------------------------------------------------------------------------
 
-/// Greedy word wrap; long words are hard-split. Always returns >= 1 row.
+/// Wrap the text at word limits. Cut a word that is too long for one
+/// row. The result has one row or more.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(4);
     let mut out = Vec::new();
     for raw_line in text.split('\n') {
         let line = raw_line.trim_end_matches('\r');
         if display_width(line) <= width {
-            out.push(line.to_string());
+            out.push(line.to_owned());
             continue;
         }
         let mut current = String::new();
@@ -922,7 +940,7 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 current_w += 1;
             }
             if ww > width {
-                // Hard-split an overlong word.
+                // Cut a word that is too long for one row.
                 for ch in word.chars() {
                     let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
                     if current_w + cw > width {
@@ -951,10 +969,11 @@ pub fn display_width(s: &str) -> usize {
         .sum()
 }
 
-/// Truncate `s` to at most `width` display columns, appending `…` if cut.
+/// Cut `s` to a maximum of `width` display columns. Add `…` after a
+/// cut.
 pub fn truncate_width(s: &str, width: usize) -> String {
     if display_width(s) <= width {
-        return s.to_string();
+        return s.to_owned();
     }
     let mut out = String::new();
     let mut w = 0;
@@ -970,17 +989,18 @@ pub fn truncate_width(s: &str, width: usize) -> String {
     out
 }
 
-/// Expand tabs so column math stays consistent.
+/// Replace each tab with spaces. Then the column counts stay correct.
 pub fn expand_tabs(s: &str) -> String {
     if s.contains('\t') {
         s.replace('\t', "    ")
     } else {
-        s.to_string()
+        s.to_owned()
     }
 }
 
-/// Build the rendered lines of one comment: a header naming author, roles and
-/// date, then the body indented behind a colored quote bar.
+/// Build the display lines of one comment. The first line shows the
+/// author, the roles, and the date. The body follows after a colored quote
+/// bar.
 pub fn comment_lines(
     c: &Comment,
     badges: &[String],
@@ -990,7 +1010,7 @@ pub fn comment_lines(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut spans = vec![
-        Span::styled("┌ ".to_string(), Style::new().fg(bar)),
+        Span::styled("┌ ".to_owned(), Style::new().fg(bar)),
         Span::styled(c.author.clone(), Style::new().bold()),
     ];
     for b in badges {
@@ -1005,7 +1025,7 @@ pub fn comment_lines(
     ));
     if c.pending {
         spans.push(Span::styled(
-            "  PENDING".to_string(),
+            "  PENDING".to_owned(),
             Style::new().fg(PENDING).bold(),
         ));
     }
@@ -1017,40 +1037,68 @@ pub fn comment_lines(
     }
     lines.push(Line::from(spans));
     let body = if c.body.trim().is_empty() {
-        "(no text)".to_string()
+        "(no text)".to_owned()
     } else {
         c.body.clone()
     };
     for row in wrap_text(&body, width.saturating_sub(2)) {
         lines.push(Line::from(vec![
-            Span::styled("│ ".to_string(), Style::new().fg(bar)),
+            Span::styled("│ ".to_owned(), Style::new().fg(bar)),
             Span::raw(row),
         ]));
     }
     lines.push(Line::from(Span::styled(
-        "└".to_string(),
+        "└".to_owned(),
         Style::new().fg(bar),
     )));
     lines
 }
 
-/// Border color for a comment given selection state.
-pub fn bar_color(selected: bool, ghost: bool, pending: bool, resolved: bool) -> Color {
+/// The selection state of a comment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Emphasis {
+    Selected,
+    Ghost,
+    Normal,
+}
+
+/// Make the selection state from the two selection flags.
+pub const fn emphasis(selected: bool, ghost: bool) -> Emphasis {
     if selected {
-        SELECTED
+        Emphasis::Selected
     } else if ghost {
-        GHOST
-    } else if pending {
-        PENDING
-    } else if resolved {
-        RESOLVED
+        Emphasis::Ghost
     } else {
-        Color::Rgb(90, 90, 110)
+        Emphasis::Normal
     }
 }
 
-/// Clamp `scroll` so the block at `block_y` (height `block_h`) is visible in a
-/// viewport of `viewport` lines.
+/// Give the border color of a comment for its state.
+pub const fn bar_color(emph: Emphasis, pending: bool, resolved: bool) -> Color {
+    match emph {
+        Emphasis::Selected => SELECTED,
+        Emphasis::Ghost => GHOST,
+        Emphasis::Normal => {
+            if pending {
+                PENDING
+            } else if resolved {
+                RESOLVED
+            } else {
+                Color::Rgb(90, 90, 110)
+            }
+        }
+    }
+}
+
+/// Change a `usize` value into a `u16` value. A too-large value becomes the
+/// `u16` maximum.
+fn clamp_u16(v: usize) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
+}
+
+/// Clamp `scroll` to make the block visible. The block starts at
+/// `block_y` and is `block_h` lines high. The viewport is `viewport` lines
+/// high.
 pub fn ensure_visible(scroll: &mut usize, block_y: usize, block_h: usize, viewport: usize) {
     if viewport == 0 {
         return;
@@ -1065,7 +1113,7 @@ pub fn ensure_visible(scroll: &mut usize, block_y: usize, block_h: usize, viewpo
     }
 }
 
-/// A summary line for a collapsed thread.
+/// Build the one-line summary of a collapsed thread.
 pub fn collapsed_thread_line(
     t: &ReviewThread,
     selected: bool,
@@ -1073,8 +1121,7 @@ pub fn collapsed_thread_line(
     width: usize,
 ) -> Line<'static> {
     let color = bar_color(
-        selected,
-        ghost,
+        emphasis(selected, ghost),
         t.comments.first().is_some_and(|c| c.pending),
         t.resolved,
     );
