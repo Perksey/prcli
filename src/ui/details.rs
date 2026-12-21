@@ -193,7 +193,7 @@ fn enter_key<B: Backend>(app: &mut App<B>) {
                 format!(
                     "Reply to thread on {}{}",
                     t.path,
-                    t.line.map(|l| format!(":{l}")).unwrap_or_default()
+                    t.line.map_or_default(|l| format!(":{l}"))
                 )
             },
         );
@@ -440,11 +440,7 @@ fn thread_blocks<B: Backend>(app: &App<B>, tid: &str, width: usize) -> Vec<Block
         }];
     }
     // The first block holds the context line and the root comment.
-    let mut ctx = format!(
-        "▾ {}{}",
-        t.path,
-        t.line.map(|l| format!(":{l}")).unwrap_or_default()
-    );
+    let mut ctx = format!("▾ {}{}", t.path, t.line.map_or_default(|l| format!(":{l}")));
     if t.resolved {
         ctx.push_str("  [resolved]");
     }
@@ -490,9 +486,7 @@ fn thread_blocks<B: Backend>(app: &App<B>, tid: &str, width: usize) -> Vec<Block
 
 /// Build the block for one timeline event.
 fn event_block(icon: &str, text: &str, date: Option<chrono::DateTime<chrono::Utc>>) -> BlockSpec {
-    let when = date
-        .map(|d| format!("  {}", d.format("%Y-%m-%d %H:%M")))
-        .unwrap_or_default();
+    let when = date.map_or_default(|d| format!("  {}", d.format("%Y-%m-%d %H:%M")));
     BlockSpec {
         lines: vec![
             Line::from(vec![

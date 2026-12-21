@@ -191,7 +191,7 @@ mod tests {
         c.insert_newline();
         c.insert_char('!');
         assert_eq!(c.text(), "hi\n!");
-        assert!(!c.text().is_empty());
+        assert_ne!(c.text(), "");
     }
 
     #[test]
@@ -238,10 +238,10 @@ mod tests {
     #[test]
     fn empty_roundtrip() {
         let c = Composer::with_text("");
-        assert!(c.text().is_empty());
+        assert_eq!(c.text(), "");
         assert_eq!(c.text(), "");
         let c = Composer::with_text("");
-        assert!(c.text().is_empty());
+        assert_eq!(c.text(), "");
     }
 
     #[test]
