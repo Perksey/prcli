@@ -670,6 +670,8 @@ mod tests {
         }
     }
 
+    // The fake answers at once, so its async functions do not await.
+    #[allow(clippy::unused_async_trait_impl)]
     impl Backend for Fake {
         fn repo_slug(&self) -> String {
             "o/r".to_owned()
