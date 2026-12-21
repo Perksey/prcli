@@ -5,14 +5,20 @@
 //! The application shell.
 //!
 //! This module controls the terminal, the event loop, and the overlays
-//! (the composer and the dialogs). It sends the API calls. It also has the
-//! render helpers that the two views share.
+//! (the composer and the dialogs). It gives the API mutations to the
+//! background queue in [`api`]. It also has the render helpers that the two
+//! views share.
 
+pub mod api;
 pub mod composer;
 pub mod details;
 pub mod files;
 
-use anyhow::Result;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
@@ -29,9 +35,14 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::backend::{Backend, Comment, CommentKind, DiffSide, PrData, ReviewEvent, ReviewThread};
 use crate::highlight::Highlighter;
+pub use api::ApiOp;
+use api::{ApiEvent, ApiQueue, Draft};
 use composer::Composer;
 use details::DetailsState;
 use files::FilesState;
+
+/// The message for an action on an item that is still being posted.
+const STILL_POSTING: &str = "This comment is still being posted. Try again in a moment.";
 
 // The color palette.
 pub const SELECTED: Color = Color::Cyan;
@@ -104,78 +115,33 @@ pub enum Overlay {
     },
 }
 
-/// One mutation for the backend.
-pub enum ApiOp {
-    PostPrComment {
-        body: String,
-    },
-    Reply {
-        thread_id: String,
-        body: String,
-        pending: bool,
-    },
-    NewThread {
-        path: String,
-        line: u32,
-        side: DiffSide,
-        body: String,
-    },
-    EditComment {
-        kind: CommentKind,
-        id: String,
-        body: String,
-    },
-    DeleteComment {
-        kind: CommentKind,
-        id: String,
-    },
-    SetResolved {
-        thread_id: String,
-        resolved: bool,
-    },
-    SubmitReview {
-        event: ReviewEvent,
-        body: String,
-    },
-    SetViewed {
-        path: String,
-        viewed: bool,
-    },
-    SetTitle {
-        title: String,
-    },
-}
-
-impl ApiOp {
-    const fn busy_text(&self) -> &'static str {
-        match self {
-            Self::PostPrComment { .. } => "Posting comment...",
-            Self::Reply { .. } => "Posting reply...",
-            Self::NewThread { .. } => "Adding pending review comment...",
-            Self::EditComment { .. } => "Saving edit...",
-            Self::DeleteComment { .. } => "Deleting comment...",
-            Self::SetResolved { .. } => "Updating thread...",
-            Self::SubmitReview { .. } => "Submitting review...",
-            Self::SetViewed { .. } => "Updating viewed state...",
-            Self::SetTitle { .. } => "Updating title...",
-        }
-    }
-}
-
 pub enum Action {
     Quit,
     Api(ApiOp),
 }
 
+/// The time between two checks for API results while no input arrives.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The frames of the activity indicator.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
 pub struct App<B: Backend> {
     pub rt: Runtime,
-    pub backend: B,
+    pub backend: Arc<B>,
     pub data: PrData,
     pub view: View,
     pub details: DetailsState,
     pub files: FilesState,
     pub overlay: Option<Overlay>,
-    pub busy: Option<String>,
+    /// The notifications that wait until the current overlay closes. A
+    /// background failure must not replace the overlay that the user works
+    /// in.
+    pub notices: VecDeque<Overlay>,
+    /// The mutations that run in the background.
+    pub api: ApiQueue,
+    /// The frame counter of the activity indicator.
+    pub spinner: usize,
     pub shift_enter: bool,
     pub highlighter: Highlighter,
 }
@@ -202,11 +168,13 @@ pub fn run<B: Backend>(rt: Runtime, backend: B) -> Result<()> {
 fn run_inner<B: Backend>(
     terminal: &mut DefaultTerminal,
     rt: Runtime,
-    mut backend: B,
+    backend: B,
     shift_enter: bool,
 ) -> Result<()> {
     draw_splash(terminal, "Loading pull request...")?;
     let data = rt.block_on(backend.load())?;
+    let backend = Arc::new(backend);
+    let api = ApiQueue::start(Arc::clone(&backend), rt.handle().clone());
     let mut app = App {
         rt,
         backend,
@@ -215,31 +183,47 @@ fn run_inner<B: Backend>(
         details: DetailsState::new(),
         files: FilesState::new(),
         overlay: None,
-        busy: None,
+        notices: VecDeque::new(),
+        api,
+        spinner: 0,
         shift_enter,
         highlighter: Highlighter::new(),
     };
     // Set the base value for head-change detection. Without it, the
     // first refresh looks like a head change. That change would remove all
     // per-file view state.
-    app.files.last_head = app.data.head.clone();
+    app.files.last_head.clone_from(&app.data.head);
+    let mut redraw = true;
     loop {
-        terminal.draw(|f| app.render(f))?;
-        match event::read()? {
-            Event::Key(key)
-                if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
-            {
-                match app.handle_key(key) {
-                    Some(Action::Quit) => break,
-                    Some(Action::Api(op)) => app.execute_api(terminal, &op)?,
-                    None => {}
-                }
-            }
-            Event::Mouse(me) => app.handle_mouse(me),
-            _ => {}
+        if redraw {
+            terminal.draw(|f| app.render(f))?;
+            redraw = false;
         }
+        if event::poll(POLL_INTERVAL)? {
+            redraw = true;
+            match event::read()? {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
+                {
+                    match app.handle_key(key) {
+                        Some(Action::Quit) => break,
+                        Some(Action::Api(op)) => app.submit_api(op),
+                        None => {}
+                    }
+                }
+                Event::Mouse(me) => app.handle_mouse(me),
+                _ => {}
+            }
+        }
+        if app.api.pending() > 0 {
+            // Animate the activity indicator.
+            app.spinner = app.spinner.wrapping_add(1);
+            redraw = true;
+        }
+        redraw |= app.process_api_events();
+        redraw |= app.show_next_notice();
     }
-    Ok(())
+    app.shutdown(terminal)
 }
 
 fn draw_splash(terminal: &mut DefaultTerminal, msg: &str) -> Result<()> {
@@ -292,7 +276,7 @@ impl<B: Backend> App<B> {
     }
 
     fn handle_mouse(&mut self, me: MouseEvent) {
-        if self.overlay.is_some() || self.busy.is_some() {
+        if self.overlay.is_some() {
             return;
         }
         match me.kind {
@@ -322,6 +306,10 @@ impl<B: Backend> App<B> {
     /// Ask for confirmation before the deletion of `c`. If deletion is
     /// not possible, tell the user why.
     pub fn request_delete(&mut self, c: &Comment) {
+        if api::is_local(&c.id) {
+            self.notify_still_posting();
+            return;
+        }
         match c.kind {
             CommentKind::PrBody => self.notify("The PR description cannot be deleted."),
             CommentKind::ReviewBody => self.notify("Review summaries cannot be deleted."),
@@ -355,6 +343,17 @@ impl<B: Backend> App<B> {
     }
 
     pub fn open_compose(&mut self, intent: ComposeIntent, title: String, initial: String) {
+        // An item that is still being posted has no id on the forge yet.
+        // Thus it cannot be edited or get a reply.
+        let target = match &intent {
+            ComposeIntent::Reply { thread_id } => Some(thread_id),
+            ComposeIntent::Edit { id, .. } => Some(id),
+            _ => None,
+        };
+        if target.is_some_and(|id| api::is_local(id)) {
+            self.notify_still_posting();
+            return;
+        }
         self.overlay = Some(Overlay::Compose(ComposeState {
             intent,
             title,
@@ -538,97 +537,151 @@ impl<B: Backend> App<B> {
     // The API calls
     // -------------------------------------------------------------------
 
-    fn execute_api(&mut self, terminal: &mut DefaultTerminal, op: &ApiOp) -> Result<()> {
-        self.busy = Some(op.busy_text().to_owned());
-        terminal.draw(|f| self.render(f))?;
-
-        // A viewed-state change is small and frequent. Apply it locally
-        // and do not reload.
-        let skip_reload = matches!(op, ApiOp::SetViewed { .. });
-
-        let result = match op {
-            ApiOp::PostPrComment { body } => self.rt.block_on(self.backend.post_pr_comment(body)),
-            ApiOp::Reply {
-                thread_id,
-                body,
-                pending,
-            } => {
-                let thread: Option<ReviewThread> = self.data.thread(thread_id).cloned();
-                match thread {
-                    Some(t) => self
-                        .rt
-                        .block_on(self.backend.reply_to_thread(&t, body, *pending)),
-                    None => Err(anyhow::anyhow!("thread no longer exists")),
-                }
+    /// Give `op` to the background queue. Close the composer at once. If
+    /// the operation fails later, the composer opens again with its text.
+    fn submit_api(&mut self, op: ApiOp) {
+        let compose = match self.overlay.take() {
+            Some(Overlay::Compose(cs)) => Some(cs),
+            other => {
+                self.overlay = other;
+                None
             }
-            ApiOp::NewThread {
-                path,
-                line,
-                side,
-                body,
-            } => self
-                .rt
-                .block_on(self.backend.start_pending_thread(path, *line, *side, body)),
-            ApiOp::EditComment { kind, id, body } => {
-                self.rt.block_on(self.backend.edit_comment(*kind, id, body))
-            }
-            ApiOp::DeleteComment { kind, id } => {
-                self.rt.block_on(self.backend.delete_comment(*kind, id))
-            }
-            ApiOp::SetResolved {
-                thread_id,
-                resolved,
-            } => self
-                .rt
-                .block_on(self.backend.set_thread_resolved(thread_id, *resolved)),
-            ApiOp::SubmitReview { event, body } => {
-                self.rt.block_on(self.backend.submit_review(*event, body))
-            }
-            ApiOp::SetViewed { path, viewed } => self
-                .rt
-                .block_on(self.backend.set_file_viewed(path, *viewed)),
-            ApiOp::SetTitle { title } => self.rt.block_on(self.backend.set_title(title)),
         };
-
-        match result {
-            Ok(()) => {
-                // The mutation was applied. Thus the composer overlay is
-                // not necessary now.
-                self.overlay = None;
-                if skip_reload {
-                    if let ApiOp::SetViewed { path, viewed } = &op
-                        && let Some(f) = self.data.files.iter_mut().find(|f| f.path == *path)
-                    {
-                        f.viewed = *viewed;
-                    }
-                } else {
-                    match self.rt.block_on(self.backend.load()) {
-                        Ok(data) => {
-                            self.data = data;
-                            self.after_reload();
-                        }
-                        Err(e) => {
-                            self.overlay = Some(Overlay::Notify {
-                                msg: format!("Posted, but refresh failed: {e:#}"),
-                                resume: None,
-                            });
-                        }
-                    }
+        if op.target_id().is_some_and(api::is_local) {
+            self.overlay = Some(Overlay::Notify {
+                msg: STILL_POSTING.into(),
+                resume: compose,
+            });
+            return;
+        }
+        let thread = match &op {
+            ApiOp::Reply { thread_id, .. } => {
+                let t = self.data.thread(thread_id).cloned();
+                if t.is_none() {
+                    self.overlay = Some(Overlay::Notify {
+                        msg: "The thread no longer exists.".into(),
+                        resume: compose,
+                    });
+                    return;
                 }
+                t
             }
-            Err(e) => {
-                let resume = match self.overlay.take() {
-                    Some(Overlay::Compose(cs)) => Some(cs),
-                    _ => None,
-                };
-                self.overlay = Some(Overlay::Notify {
-                    msg: format!("{e:#}"),
-                    resume,
-                });
+            _ => None,
+        };
+        let draft = compose.map(|cs| Draft {
+            body: cs.composer.text(),
+            intent: cs.intent,
+            title: cs.title,
+            initial: cs.initial,
+        });
+        if let Err(e) = self.api.submit(&mut self.data, op, thread, draft) {
+            self.notify(format!("{e:#}"));
+            return;
+        }
+        // The optimistic update can add or change items.
+        self.after_reload();
+    }
+
+    /// Handle the results of the background operations. Return true if
+    /// the interface must be drawn again.
+    fn process_api_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(event) = self.api.poll() {
+            changed = true;
+            match event {
+                ApiEvent::Completed => {}
+                ApiEvent::Failed { message, draft } => {
+                    let resume = draft.map(|d| ComposeState {
+                        composer: Composer::with_text(&d.body),
+                        intent: d.intent,
+                        title: d.title,
+                        initial: d.initial,
+                    });
+                    self.notices.push_back(Overlay::Notify {
+                        msg: message,
+                        resume,
+                    });
+                }
+                ApiEvent::Reloaded(data) => {
+                    self.data = *data;
+                    self.after_reload();
+                }
+                ApiEvent::ReloadFailed(e) => {
+                    self.notices.push_back(Overlay::Notify {
+                        msg: format!("Saved, but refresh failed: {e}"),
+                        resume: None,
+                    });
+                }
             }
         }
-        self.busy = None;
+        changed
+    }
+
+    /// Show the next waiting notification if no overlay is open. Return
+    /// true if it showed one.
+    fn show_next_notice(&mut self) -> bool {
+        if self.overlay.is_some() {
+            return false;
+        }
+        self.overlay = self.notices.pop_front();
+        self.overlay.is_some()
+    }
+
+    /// Wait for the background operations before the program exits. A
+    /// second Ctrl-C stops the wait. Return an error that lists each
+    /// operation that failed or did not complete.
+    fn shutdown(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        self.api.close();
+        let mut failures: Vec<String> = Vec::new();
+        let mut abandoned = Vec::new();
+        while self.api.pending() > 0 {
+            let n = self.api.pending();
+            let msg = format!(
+                "{} Waiting for {n} pending GitHub change{}... (Ctrl-C to quit now)",
+                SPINNER[self.spinner % SPINNER.len()],
+                if n == 1 { "" } else { "s" }
+            );
+            draw_splash(terminal, &msg)?;
+            self.spinner = self.spinner.wrapping_add(1);
+            if event::poll(POLL_INTERVAL)?
+                && let Event::Key(key) = event::read()?
+                && key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                abandoned = self.api.outstanding_texts();
+                break;
+            }
+            while let Some(event) = self.api.poll() {
+                if let ApiEvent::Failed { message, draft } = event {
+                    failures.push(message);
+                    if let Some(d) = draft
+                        && !d.body.trim().is_empty()
+                    {
+                        failures.push(format!("Your text was:\n{}", d.body));
+                    }
+                }
+            }
+        }
+        if self.api.worker_finished() {
+            self.api.join();
+        } else {
+            // The worker still waits for a network response. A shutdown of
+            // the runtime under it could make it panic, and the process
+            // exits now anyway. Thus leave the runtime alive.
+            std::mem::forget(self.rt);
+        }
+        for text in abandoned {
+            failures.push(format!("Not sent: {}", text.trim_end_matches("...")));
+        }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("\n"));
+        }
         Ok(())
+    }
+
+    /// Tell the user that an item is not posted yet.
+    fn notify_still_posting(&mut self) {
+        self.notify(STILL_POSTING);
     }
 
     fn after_reload(&mut self) {
@@ -698,13 +751,9 @@ impl<B: Backend> App<B> {
     }
 
     fn render_bottom_bar(&self, f: &mut Frame, area: Rect) {
-        if let Some(busy) = &self.busy {
-            f.render_widget(
-                Paragraph::new(Line::from(busy.as_str()).centered()).bg(Color::Rgb(60, 60, 30)),
-                area,
-            );
-            return;
-        }
+        // The status of the background operations goes on the right. The
+        // key hints stay visible, because the operations do not block.
+        let area = self.render_api_status(f, area);
         let keys = self.current_keys();
         let mut spans = Vec::new();
         for (key, desc) in keys {
@@ -718,6 +767,30 @@ impl<B: Backend> App<B> {
             Paragraph::new(Line::from(spans)).bg(Color::Rgb(30, 30, 40)),
             area,
         );
+    }
+
+    /// Draw the status of the background operations on the right of the
+    /// bottom bar. The key hints stay visible, because the operations do
+    /// not block. Return the area that remains for the key hints.
+    fn render_api_status(&self, f: &mut Frame, area: Rect) -> Rect {
+        let Some(status) = self.api.status() else {
+            return area;
+        };
+        let n = self.api.pending();
+        let more = if n > 1 {
+            format!(" (+{} more)", n - 1)
+        } else {
+            String::new()
+        };
+        let text = format!(" {} {status}{more} ", SPINNER[self.spinner % SPINNER.len()]);
+        let width = clamp_u16(text.chars().count()).min(area.width);
+        let [keys_area, status_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
+        f.render_widget(
+            Paragraph::new(Line::from(text)).bg(Color::Rgb(60, 60, 30)),
+            status_area,
+        );
+        keys_area
     }
 
     /// Give the key hints for the current interface state.
@@ -1027,6 +1100,12 @@ pub fn comment_lines(
         spans.push(Span::styled(
             "  PENDING".to_owned(),
             Style::new().fg(PENDING).bold(),
+        ));
+    }
+    if let Some(state) = c.in_flight {
+        spans.push(Span::styled(
+            format!("  {state}"),
+            Style::new().fg(Color::Yellow).italic(),
         ));
     }
     if let Some(extra) = header_extra {

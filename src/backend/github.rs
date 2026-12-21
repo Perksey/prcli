@@ -11,6 +11,7 @@
 //! replies.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -30,7 +31,15 @@ pub struct GitHubBackend {
     owner: String,
     repo: String,
     number: u64,
-    // The `load` operation fills these fields.
+    /// The `load` operation fills this state. A lock protects it: the
+    /// interface sends the mutations from a worker thread, and it loads the
+    /// file contents from the main thread at the same time. No code holds
+    /// the lock across an `await`.
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
     pr_id: String,
     head_sha: String,
     merge_base_sha: String,
@@ -55,13 +64,18 @@ impl GitHubBackend {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             number,
-            pr_id: String::new(),
-            head_sha: String::new(),
-            merge_base_sha: String::new(),
-            pending_review_id: None,
-            file_meta: HashMap::new(),
-            cached_files: Vec::new(),
+            state: Mutex::new(State::default()),
         })
+    }
+
+    /// Lock the mutable state. A panic on an other thread cannot make the
+    /// state invalid, so a poisoned lock is still usable.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pr_id(&self) -> String {
+        self.state().pr_id.clone()
     }
 
     async fn gql(&self, query: &str, vars: Value) -> Result<Value> {
@@ -71,22 +85,26 @@ impl GitHubBackend {
             .map_err(api_err)
     }
 
-    async fn ensure_pending_review(&mut self) -> Result<String> {
-        if let Some(id) = &self.pending_review_id {
-            return Ok(id.clone());
+    async fn ensure_pending_review(&self) -> Result<String> {
+        let (existing, pr_id) = {
+            let st = self.state();
+            (st.pending_review_id.clone(), st.pr_id.clone())
+        };
+        if let Some(id) = existing {
+            return Ok(id);
         }
         let data = self
             .gql(
                 "mutation($pr:ID!) { addPullRequestReview(input:{pullRequestId:$pr}) { \
                    pullRequestReview { id } } }",
-                json!({ "pr": self.pr_id }),
+                json!({ "pr": pr_id }),
             )
             .await?;
         let id = data["addPullRequestReview"]["pullRequestReview"]["id"]
             .as_str()
             .context("no pending review id returned")?
             .to_owned();
-        self.pending_review_id = Some(id.clone());
+        self.state().pending_review_id = Some(id.clone());
         Ok(id)
     }
 }
@@ -211,6 +229,7 @@ impl CommentNode {
             can_delete: self.viewer_can_delete
                 && matches!(kind, CommentKind::Issue | CommentKind::ReviewComment),
             pending: self.state.as_deref() == Some("PENDING"),
+            in_flight: None,
         }
     }
 
@@ -678,7 +697,8 @@ impl GitHubBackend {
                 *thread_ids = ids_of(id);
             }
         }
-        if let Some(pid) = self.pending_review_id.clone() {
+        let pending_id = self.state().pending_review_id.clone();
+        if let Some(pid) = pending_id {
             let present = timeline
                 .iter()
                 .any(|e| matches!(e, TimelineEntry::Review { id, .. } if *id == pid));
@@ -697,6 +717,7 @@ impl GitHubBackend {
                         can_edit: true,
                         can_delete: false,
                         pending: true,
+                        in_flight: None,
                     },
                     thread_ids,
                 });
@@ -706,11 +727,12 @@ impl GitHubBackend {
 
     /// Update the file list and the merge base. Do the REST calls only when
     /// the head commit changed. Thus a refresh after a comment is fast.
-    async fn refresh_files(&mut self, core: &PrCore) -> Result<()> {
-        let head_changed = self.head_sha != core.head_ref_oid || self.cached_files.is_empty();
-        self.head_sha.clone_from(&core.head_ref_oid);
-        if !head_changed {
-            return Ok(());
+    async fn refresh_files(&self, core: &PrCore) -> Result<()> {
+        {
+            let st = self.state();
+            if st.head_sha == core.head_ref_oid && !st.cached_files.is_empty() {
+                return Ok(());
+            }
         }
         // The REST file list supplies the rename metadata.
         let first_page: octocrab::Page<DiffEntry> = self
@@ -725,7 +747,7 @@ impl GitHubBackend {
             .await
             .map_err(api_err)?;
         let rest_files: Vec<DiffEntry> = self.crab.all_pages(first_page).await.map_err(api_err)?;
-        self.file_meta = rest_files
+        let file_meta = rest_files
             .iter()
             .map(|d| {
                 (
@@ -734,7 +756,7 @@ impl GitHubBackend {
                 )
             })
             .collect();
-        self.cached_files = rest_files
+        let cached_files = rest_files
             .iter()
             .map(|d| FileChange {
                 path: d.filename.clone(),
@@ -756,7 +778,14 @@ impl GitHubBackend {
             .send()
             .await
             .map_err(api_err)?;
-        self.merge_base_sha = cmp.merge_base_commit.sha;
+        // Store the new state in one step. Then a concurrent file load
+        // never sees a merge base of an other head.
+        let mut st = self.state();
+        st.head_sha.clone_from(&core.head_ref_oid);
+        st.file_meta = file_meta;
+        st.cached_files = cached_files;
+        st.merge_base_sha = cmp.merge_base_commit.sha;
+        drop(st);
         Ok(())
     }
 
@@ -820,6 +849,7 @@ fn timeline_entry(node: TimelineNode) -> Option<TimelineEntry> {
                 can_edit: r.viewer_can_update,
                 can_delete: false,
                 pending: r.state == "PENDING",
+                in_flight: None,
             },
             thread_ids: Vec::new(),
         }),
@@ -1001,7 +1031,7 @@ impl Backend for GitHubBackend {
         format!("{}/{}", self.owner, self.repo)
     }
 
-    async fn load(&mut self) -> Result<PrData> {
+    async fn load(&self) -> Result<PrData> {
         let vars = json!({ "owner": self.owner, "name": self.repo, "number": self.number });
         let mut data = self.gql(&main_query(), vars).await?;
         let viewer = data["viewer"]["login"]
@@ -1018,16 +1048,20 @@ impl Backend for GitHubBackend {
             );
         }
         let core: PrCore = serde_json::from_value(pr.clone())?;
-        self.pr_id.clone_from(&core.id);
-
         // Find the pending review of the viewer, if one exists.
         let pending: Conn<PendingReviewNode> = serde_json::from_value(pr["reviews"].take())?;
-        self.pending_review_id = pending
+        let pending_review_id = pending
             .nodes
             .into_iter()
             .flatten()
             .find(|r| who(r.author.as_ref()) == viewer)
             .map(|r| r.id);
+        let has_pending_review = pending_review_id.is_some();
+        {
+            let mut st = self.state();
+            st.pr_id.clone_from(&core.id);
+            st.pending_review_id = pending_review_id;
+        }
 
         let mut timeline = self.collect_timeline(pr["timelineItems"].take()).await?;
         let threads = self.collect_threads(pr["reviewThreads"].take()).await?;
@@ -1036,6 +1070,7 @@ impl Backend for GitHubBackend {
         self.refresh_files(&core).await?;
 
         let files: Vec<FileChange> = self
+            .state()
             .cached_files
             .iter()
             .map(|f| FileChange {
@@ -1069,36 +1104,44 @@ impl Backend for GitHubBackend {
                 can_edit: core.viewer_can_update,
                 can_delete: false,
                 pending: false,
+                in_flight: None,
             },
+            viewer,
             timeline,
             threads,
             files,
-            has_pending_review: self.pending_review_id.is_some(),
+            has_pending_review,
             head: core.head_ref_oid,
         })
     }
 
-    async fn file_content(&mut self, path: &str, side: FileSide) -> Result<FileContent> {
-        let (old_path, status) = self
-            .file_meta
-            .get(path)
-            .cloned()
-            .unwrap_or((None, FileStatus::Modified));
+    async fn file_content(&self, path: &str, side: FileSide) -> Result<FileContent> {
+        let (old_path, status, merge_base_sha, head_sha) = {
+            let st = self.state();
+            let (old_path, status) = st
+                .file_meta
+                .get(path)
+                .cloned()
+                .unwrap_or((None, FileStatus::Modified));
+            (
+                old_path,
+                status,
+                st.merge_base_sha.clone(),
+                st.head_sha.clone(),
+            )
+        };
         let (sha, fetch_path) = match side {
             FileSide::Base => {
                 if status == FileStatus::Added {
                     return Ok(FileContent::Absent);
                 }
-                (
-                    self.merge_base_sha.clone(),
-                    old_path.unwrap_or_else(|| path.to_owned()),
-                )
+                (merge_base_sha, old_path.unwrap_or_else(|| path.to_owned()))
             }
             FileSide::Head => {
                 if status == FileStatus::Removed {
                     return Ok(FileContent::Absent);
                 }
-                (self.head_sha.clone(), path.to_owned())
+                (head_sha, path.to_owned())
             }
         };
         let resp = self
@@ -1124,18 +1167,18 @@ impl Backend for GitHubBackend {
         }
     }
 
-    async fn post_pr_comment(&mut self, body: &str) -> Result<()> {
+    async fn post_pr_comment(&self, body: &str) -> Result<()> {
         self.gql(
             "mutation($id:ID!, $body:String!) { \
                addComment(input:{subjectId:$id, body:$body}) { clientMutationId } }",
-            json!({ "id": self.pr_id, "body": body }),
+            json!({ "id": self.pr_id(), "body": body }),
         )
         .await?;
         Ok(())
     }
 
     async fn reply_to_thread(
-        &mut self,
+        &self,
         thread: &ReviewThread,
         body: &str,
         pending: bool,
@@ -1164,7 +1207,7 @@ impl Backend for GitHubBackend {
     }
 
     async fn start_pending_thread(
-        &mut self,
+        &self,
         path: &str,
         line: u32,
         side: DiffSide,
@@ -1186,7 +1229,7 @@ impl Backend for GitHubBackend {
         Ok(())
     }
 
-    async fn edit_comment(&mut self, kind: CommentKind, id: &str, body: &str) -> Result<()> {
+    async fn edit_comment(&self, kind: CommentKind, id: &str, body: &str) -> Result<()> {
         let (query, vars) = match kind {
             CommentKind::PrBody => (
                 "mutation($id:ID!, $body:String!) { \
@@ -1215,7 +1258,7 @@ impl Backend for GitHubBackend {
         Ok(())
     }
 
-    async fn delete_comment(&mut self, kind: CommentKind, id: &str) -> Result<()> {
+    async fn delete_comment(&self, kind: CommentKind, id: &str) -> Result<()> {
         let query = match kind {
             CommentKind::Issue => {
                 "mutation($id:ID!) { deleteIssueComment(input:{id:$id}) { clientMutationId } }"
@@ -1232,7 +1275,7 @@ impl Backend for GitHubBackend {
         Ok(())
     }
 
-    async fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()> {
+    async fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<()> {
         let query = if resolved {
             "mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { clientMutationId } }"
         } else {
@@ -1242,7 +1285,7 @@ impl Backend for GitHubBackend {
         Ok(())
     }
 
-    async fn submit_review(&mut self, event: ReviewEvent, body: &str) -> Result<()> {
+    async fn submit_review(&self, event: ReviewEvent, body: &str) -> Result<()> {
         let ev = match event {
             ReviewEvent::Approve => "APPROVE",
             ReviewEvent::RequestChanges => "REQUEST_CHANGES",
@@ -1253,7 +1296,8 @@ impl Backend for GitHubBackend {
         } else {
             Value::String(body.to_owned())
         };
-        if let Some(rid) = self.pending_review_id.clone() {
+        let pending_id = self.state().pending_review_id.clone();
+        if let Some(rid) = pending_id {
             self.gql(
                 "mutation($rid:ID!, $event:PullRequestReviewEvent!, $body:String) { \
                    submitPullRequestReview(input:{ \
@@ -1266,15 +1310,15 @@ impl Backend for GitHubBackend {
                 "mutation($pr:ID!, $event:PullRequestReviewEvent!, $body:String) { \
                    addPullRequestReview(input:{pullRequestId:$pr, event:$event, body:$body}) { \
                    clientMutationId } }",
-                json!({ "pr": self.pr_id, "event": ev, "body": body_val }),
+                json!({ "pr": self.pr_id(), "event": ev, "body": body_val }),
             )
             .await?;
         }
-        self.pending_review_id = None;
+        self.state().pending_review_id = None;
         Ok(())
     }
 
-    async fn set_file_viewed(&mut self, path: &str, viewed: bool) -> Result<()> {
+    async fn set_file_viewed(&self, path: &str, viewed: bool) -> Result<()> {
         let query = if viewed {
             "mutation($pr:ID!, $path:String!) { \
                markFileAsViewed(input:{pullRequestId:$pr, path:$path}) { clientMutationId } }"
@@ -1282,16 +1326,16 @@ impl Backend for GitHubBackend {
             "mutation($pr:ID!, $path:String!) { \
                unmarkFileAsViewed(input:{pullRequestId:$pr, path:$path}) { clientMutationId } }"
         };
-        self.gql(query, json!({ "pr": self.pr_id, "path": path }))
+        self.gql(query, json!({ "pr": self.pr_id(), "path": path }))
             .await?;
         Ok(())
     }
 
-    async fn set_title(&mut self, title: &str) -> Result<()> {
+    async fn set_title(&self, title: &str) -> Result<()> {
         self.gql(
             "mutation($id:ID!, $title:String!) { \
                updatePullRequest(input:{pullRequestId:$id, title:$title}) { clientMutationId } }",
-            json!({ "id": self.pr_id, "title": title }),
+            json!({ "id": self.pr_id(), "title": title }),
         )
         .await?;
         Ok(())
