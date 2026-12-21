@@ -69,6 +69,10 @@ pub struct Comment {
     /// This is true for a review comment in the pending review of the
     /// viewer.
     pub pending: bool,
+    /// The interface sets this text, for example "posting...", while an
+    /// API call for the comment is not complete. A backend always sets
+    /// `None`.
+    pub in_flight: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +215,8 @@ pub struct PrData {
     /// The login of the pull request author. The interface uses it for
     /// the "Author" badge.
     pub author: String,
+    /// The login of the user of the token.
+    pub viewer: String,
     /// The description. The interface shows it as a comment.
     pub description: Comment,
     pub timeline: Vec<TimelineEntry>,
@@ -232,35 +238,35 @@ impl PrData {
 /// Each operation that the interface can do, without relation to one
 /// concrete forge. The application is generic across this trait. Thus the
 /// trait can use plain async functions.
+///
+/// The interface shares one backend between two threads: the main thread
+/// loads data, and a worker thread sends the mutations in order. Thus each
+/// operation takes `&self`, and an implementation must be `Send + Sync`.
 #[allow(async_fn_in_trait)]
-pub trait Backend {
+pub trait Backend: Send + Sync + 'static {
     /// The "org/repo" text for the title bar.
     fn repo_slug(&self) -> String;
 
     /// Download all data for the two views. File contents are separate.
-    async fn load(&mut self) -> Result<PrData>;
+    async fn load(&self) -> Result<PrData>;
 
     /// Download one side of a changed file. The result is complete.
-    async fn file_content(&mut self, path: &str, side: FileSide) -> Result<FileContent>;
+    async fn file_content(&self, path: &str, side: FileSide) -> Result<FileContent>;
 
     /// Post a plain comment in the pull request conversation.
-    async fn post_pr_comment(&mut self, body: &str) -> Result<()>;
+    async fn post_pr_comment(&self, body: &str) -> Result<()>;
 
     /// Reply to a review thread. If `pending` is true, the reply goes
     /// into the pending review of the viewer. The operation creates the
     /// pending review if necessary. If `pending` is false, the operation
     /// posts the reply immediately.
-    async fn reply_to_thread(
-        &mut self,
-        thread: &ReviewThread,
-        body: &str,
-        pending: bool,
-    ) -> Result<()>;
+    async fn reply_to_thread(&self, thread: &ReviewThread, body: &str, pending: bool)
+    -> Result<()>;
 
     /// Start a new review thread in the pending review of the viewer.
     /// The operation creates the pending review if necessary.
     async fn start_pending_thread(
-        &mut self,
+        &self,
         path: &str,
         line: u32,
         side: DiffSide,
@@ -268,22 +274,22 @@ pub trait Backend {
     ) -> Result<()>;
 
     /// Edit a comment of each kind. This includes the description.
-    async fn edit_comment(&mut self, kind: CommentKind, id: &str, body: &str) -> Result<()>;
+    async fn edit_comment(&self, kind: CommentKind, id: &str, body: &str) -> Result<()>;
 
     /// Delete a comment. Only a conversation comment or a review comment
     /// can be deleted.
-    async fn delete_comment(&mut self, kind: CommentKind, id: &str) -> Result<()>;
+    async fn delete_comment(&self, kind: CommentKind, id: &str) -> Result<()>;
 
     /// Set or remove the resolved state of a review thread.
-    async fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()>;
+    async fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<()>;
 
     /// Submit the review of the viewer. This includes the pending
     /// threads.
-    async fn submit_review(&mut self, event: ReviewEvent, body: &str) -> Result<()>;
+    async fn submit_review(&self, event: ReviewEvent, body: &str) -> Result<()>;
 
     /// Set or remove the viewed state of a file for the viewer.
-    async fn set_file_viewed(&mut self, path: &str, viewed: bool) -> Result<()>;
+    async fn set_file_viewed(&self, path: &str, viewed: bool) -> Result<()>;
 
     /// Change the pull request title.
-    async fn set_title(&mut self, title: &str) -> Result<()>;
+    async fn set_title(&self, title: &str) -> Result<()>;
 }
