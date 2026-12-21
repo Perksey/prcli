@@ -655,7 +655,7 @@ fn open_reply<B: Backend>(app: &mut App<B>, tid: String) {
             format!(
                 "Reply to thread on {}{}",
                 t.path,
-                t.line.map(|l| format!(":{l}")).unwrap_or_default()
+                t.line.map_or_default(|l| format!(":{l}"))
             )
         },
     );
@@ -1247,18 +1247,16 @@ fn content_title(pane: Pane, split_mode: bool) -> String {
 fn content_head_line<B: Backend>(app: &App<B>, path: &str, width: usize) -> Line<'static> {
     use std::fmt::Write as _;
     let fc = app.data.files.iter().find(|f| f.path == path);
-    let extra = fc
-        .map(|fc| {
-            let mut s = format!(" +{} -{}", fc.additions, fc.deletions);
-            if let Some(old) = &fc.old_path {
-                let _ = write!(s, "  (from {old})");
-            }
-            if fc.viewed {
-                s.push_str("  viewed ✓");
-            }
-            s
-        })
-        .unwrap_or_default();
+    let extra = fc.map_or_default(|fc| {
+        let mut s = format!(" +{} -{}", fc.additions, fc.deletions);
+        if let Some(old) = &fc.old_path {
+            let _ = write!(s, "  (from {old})");
+        }
+        if fc.viewed {
+            s.push_str("  viewed ✓");
+        }
+        s
+    });
     Line::from(vec![
         Span::styled(
             truncate_width(path, width.saturating_sub(display_width(&extra))),
@@ -1615,9 +1613,9 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1, "ef");
         let out = skip_cols(&s, 6);
-        assert!(out.is_empty());
+        assert_eq!(out, vec![]);
         let out = skip_cols(&s, 99);
-        assert!(out.is_empty());
+        assert_eq!(out, vec![]);
     }
 
     #[test]

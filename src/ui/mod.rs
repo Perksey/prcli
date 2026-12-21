@@ -1207,7 +1207,7 @@ pub fn collapsed_thread_line(
     let mut text = format!(
         "▸ {}{} — {} comment{}",
         t.path,
-        t.line.map(|l| format!(":{l}")).unwrap_or_default(),
+        t.line.map_or_default(|l| format!(":{l}")),
         t.comments.len(),
         if t.comments.len() == 1 { "" } else { "s" },
     );
