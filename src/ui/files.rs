@@ -69,6 +69,10 @@ pub struct FilesState {
     pub collapsed_dirs: HashSet<String>,
     pub tree_sel: usize,
     pub tree_scroll: usize,
+    /// Key navigation and clicks set this flag. Then the next render
+    /// scrolls the tree selection into view. Wheel scrolling does not set
+    /// the flag, so the tree can scroll away from the selection.
+    pub tree_snap: bool,
     pub pane: Pane,
     pub split: bool,
     pub current: Option<String>,
@@ -85,6 +89,7 @@ impl FilesState {
             collapsed_dirs: HashSet::new(),
             tree_sel: 0,
             tree_scroll: 0,
+            tree_snap: true,
             pane: Pane::Tree,
             split: false,
             current: None,
@@ -497,14 +502,22 @@ fn tree_key<B: Backend>(app: &mut App<B>, key: KeyEvent) -> Option<Action> {
                 app.files.collapsed_dirs.remove(path);
             }
         }
+        KeyCode::Enter => match rows.get(app.files.tree_sel) {
+            // Enter opens the highlighted file. The arrow keys only move
+            // the highlight, so that a file does not load at each step.
+            Some(TreeRow::File { index, .. }) => {
+                app.files.current = Some(app.data.files[*index].path.clone());
+            }
+            // Enter on a directory folds or unfolds it.
+            Some(TreeRow::Dir { path, .. }) => {
+                let dirs = &mut app.files.collapsed_dirs;
+                let _ = dirs.remove(path) || dirs.insert(path.clone());
+            }
+            None => {}
+        },
         _ => return None,
     }
-    // The shown file follows the sidebar selection.
-    let rows = tree_rows(app);
-    if let Some(TreeRow::File { index, .. }) = rows.get(app.files.tree_sel) {
-        let path = app.data.files[*index].path.clone();
-        app.files.current = Some(path);
-    }
+    app.files.tree_snap = true;
     None
 }
 
@@ -777,7 +790,8 @@ fn thread_mode_key<B: Backend>(
 pub fn key_hints<B: Backend>(app: &App<B>) -> Vec<(String, String)> {
     if app.files.pane == Pane::Tree {
         return vec![
-            ("↑↓".into(), "file".into()),
+            ("↑↓".into(), "move".into()),
+            ("Enter".into(), "open file".into()),
             ("←→".into(), "fold dir".into()),
             ("x".into(), "viewed".into()),
             ("Tab".into(), "pane".into()),
@@ -816,24 +830,18 @@ pub fn key_hints<B: Backend>(app: &App<B>) -> Vec<(String, String)> {
     }
 }
 
-/// Route a mouse-wheel event to the pane under the pointer: the tree moves
-/// its selection. The content pane scrolls without a cursor move.
+/// Route a mouse-wheel event to the pane under the pointer. The two panes
+/// scroll without a selection or cursor move: the shown file changes only
+/// on a click or on Enter.
 pub fn handle_scroll<B: Backend>(app: &mut App<B>, col: u16, row: u16, down: bool) {
     let pos = Position::new(col, row);
     if app.files.side_rect.contains(pos) {
-        let len = tree_rows(app).len();
-        if len == 0 {
-            return;
-        }
-        app.files.tree_sel = if down {
-            (app.files.tree_sel + 3).min(len - 1)
+        // The render clamps the scroll to the last full page.
+        app.files.tree_scroll = if down {
+            app.files.tree_scroll.saturating_add(3)
         } else {
-            app.files.tree_sel.saturating_sub(3)
+            app.files.tree_scroll.saturating_sub(3)
         };
-        let rows = tree_rows(app);
-        if let Some(TreeRow::File { index, .. }) = rows.get(app.files.tree_sel) {
-            app.files.current = Some(app.data.files[*index].path.clone());
-        }
     } else if app.files.content_rect.contains(pos)
         && let Some(path) = app.files.current.clone()
         && let Some(view) = app.files.cache.get_mut(&path)
@@ -863,6 +871,7 @@ pub fn handle_click<B: Backend>(app: &mut App<B>, col: u16, row: u16) {
         if idx < rows.len() {
             app.files.pane = Pane::Tree;
             app.files.tree_sel = idx;
+            app.files.tree_snap = true;
             if let Some(TreeRow::File { index, .. }) = rows.get(idx) {
                 app.files.current = Some(app.data.files[*index].path.clone());
             }
@@ -959,6 +968,7 @@ pub fn render<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
                 .iter()
                 .position(|r| matches!(r, TreeRow::File { .. }))
                 .unwrap_or(0);
+            app.files.tree_snap = true;
         }
     }
     if let Some(path) = app.files.current.clone() {
@@ -991,7 +1001,13 @@ fn render_tree<B: Backend>(app: &mut App<B>, f: &mut Frame, area: Rect) {
     let rows = tree_rows(app);
     app.files.tree_sel = app.files.tree_sel.min(rows.len().saturating_sub(1));
     let viewport = inner.height as usize;
-    ensure_visible(&mut app.files.tree_scroll, app.files.tree_sel, 1, viewport);
+    if std::mem::take(&mut app.files.tree_snap) {
+        ensure_visible(&mut app.files.tree_scroll, app.files.tree_sel, 1, viewport);
+    }
+    app.files.tree_scroll = app
+        .files
+        .tree_scroll
+        .min(rows.len().saturating_sub(viewport));
 
     let mut lines = Vec::new();
     for (i, row) in rows
